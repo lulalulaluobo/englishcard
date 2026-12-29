@@ -32,6 +32,7 @@ class Cards extends ItemView {
     this.filter = "全部";
     this.search = "";
     this.contentEl.classList.add("ac-root");
+    this.plugin.syncMobileChrome?.();
     // 还原工作区或从笔记选区进入创建页时，不抢先播放。
     await this.go(1);
   }
@@ -39,6 +40,7 @@ class Cards extends ItemView {
     this.closed = true;
     this.stop();
     clearTimeout(this.timer);
+    this.plugin.syncMobileChrome?.();
   }
   stop() {
     this.playId = (this.playId || 0) + 1;

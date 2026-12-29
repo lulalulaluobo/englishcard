@@ -29,10 +29,19 @@ module.exports = class AudioCards extends Plugin {
         this.registerEvent(this.app.vault.on(name, drop));
     }
     this.controller = new AbortController();
+    this.activeDocs = new Set();
+    if (this.app.workspace?.on && this.registerEvent) {
+      const sync = () => this.syncMobileChrome();
+      for (const name of ["active-leaf-change", "layout-change"])
+        this.registerEvent(this.app.workspace.on(name, sync));
+    }
     this.register(() => {
       this.controller.abort();
       this.audio.close();
       this.store.clear();
+      for (const doc of this.activeDocs)
+        doc.body?.classList.remove("ac-view-active");
+      this.activeDocs.clear();
     });
     delete this.settings.region;
     delete this.settings.url;
@@ -55,6 +64,22 @@ module.exports = class AudioCards extends Plugin {
       name: "创建听力卡",
       editorCallback: (editor) => this.open(editor.getSelection().trim()),
     });
+    this.syncMobileChrome();
+  }
+  syncMobileChrome() {
+    const w = this.app.workspace;
+    if (!w?.getActiveViewOfType) return;
+    const active = w.getActiveViewOfType(Cards)?.contentEl?.ownerDocument;
+    for (const doc of this.activeDocs) {
+      if (doc !== active) {
+        doc.body?.classList.remove("ac-view-active");
+        this.activeDocs.delete(doc);
+      }
+    }
+    if (active?.body) {
+      active.body.classList.add("ac-view-active");
+      this.activeDocs.add(active);
+    }
   }
   async open(selection) {
     const w = this.app.workspace;

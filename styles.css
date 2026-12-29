@@ -644,3 +644,9 @@
 .ac-root .ac-locked {
   margin: 14px 0 0;
 }
+
+/* 移动端停留在 Audio Cards 视图时隐藏 Obsidian 底部导航与编辑工具栏，避免遮挡底部切换栏。 */
+body.is-mobile.ac-view-active .mobile-navbar,
+body.is-mobile.ac-view-active .mobile-toolbar {
+  display: none !important;
+}
