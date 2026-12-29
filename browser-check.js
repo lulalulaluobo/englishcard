@@ -1,0 +1,229 @@
+// 可选联网验收：只发送 demo 示例句，在临时 Chromium 配置中测试跨刷新离线播放。
+const { chromium } = require("playwright");
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+async function test() {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 360, height: 760 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    const page = await context.newPage();
+    let requests = 0;
+    page.on("websocket", (ws) => {
+      if (ws.url() === "wss://etts.lucc.fun/") requests++;
+    });
+    page.on("pageerror", (e) => console.error(e.message));
+    await page.route("https://test.invalid/", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: '<meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0}.view-content{height:100vh}</style><body class="workspace-leaf-content"><div class="view-content"></div>',
+      }),
+    );
+    async function open() {
+      await page.goto("https://test.invalid/");
+      await page.addStyleTag({ path: "styles.css" });
+      await page.evaluate(
+        async ({ code, md }) => {
+          const root = document.querySelector(".view-content");
+          root.empty = () => root.replaceChildren();
+          const app = {
+            appId: "test",
+            vault: {
+              getMarkdownFiles: () => [
+                {
+                  parent: { path: "AudioCards/Cards" },
+                  path: "AudioCards/Cards/ac-001.md",
+                },
+              ],
+              cachedRead: () => md,
+            },
+          };
+          const api = {
+            setIcon(mark) {
+              mark.innerHTML = "<svg></svg>";
+            },
+            Notice: class {
+              constructor(s) {
+                window.error = s;
+              }
+            },
+            parseYaml: (s) =>
+              Object.fromEntries(
+                s
+                  .split("\n")
+                  .map((l) => [
+                    l.split(":")[0],
+                    JSON.parse(l.slice(l.indexOf(":") + 1)),
+                  ]),
+              ),
+            Plugin: class {
+              constructor() {
+                this.app = app;
+              }
+              loadData() {
+                // 示例卡为新卡，关闭顺序解锁以验证主动表达交互。
+                return { approved: "wss://etts.lucc.fun/", unlockDays: 0 };
+              }
+              register() {}
+              registerView(t, fn) {
+                window.view = fn();
+              }
+              addSettingTab() {}
+              addRibbonIcon() {}
+              addCommand() {}
+            },
+            ItemView: class {
+              constructor() {
+                this.app = app;
+                this.contentEl = root;
+              }
+            },
+            PluginSettingTab: class {},
+          };
+          const m = {};
+          new Function("module", "require", code)(m, () => api);
+          window.plugin = new m.exports();
+          await window.plugin.onload();
+          await window.view.onOpen();
+        },
+        {
+          code: fs.readFileSync("main.js", "utf8"),
+          md: fs.readFileSync("demo/AudioCards/Cards/ac-001.md", "utf8"),
+        },
+      );
+    }
+    async function play() {
+      await page.locator(".play").tap();
+      await page.waitForFunction(
+        () => window.error || window.view.player?.currentTime > 0.05,
+        null,
+        { timeout: 22000 },
+      );
+      const report = await page.evaluate(() => ({
+        error: window.error,
+        duration: window.view.player?.duration,
+      }));
+      assert.ok(!report.error, report.error);
+      assert.ok(report.duration > 2);
+      return report.duration;
+    }
+    await open();
+    assert.equal(requests, 0);
+    const duration = await play();
+    assert.equal(requests, 1);
+    await open();
+    await context.setOffline(true);
+    assert.equal(await play(), duration);
+    const speed = page.locator(".ac-speed");
+    await speed.tap();
+    assert.equal(await speed.innerText(), "0.85×");
+    assert.ok(await page.evaluate(() => window.view.player.preservesPitch));
+    await speed.tap();
+    await speed.tap();
+    assert.equal(
+      await page.evaluate(() => window.view.player.playbackRate),
+      0.5,
+    );
+    assert.equal(await play(), duration);
+    const elapsed = await page.evaluate(async () => {
+      const audio = window.view.player;
+      const start = audio.currentTime;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return audio.currentTime - start;
+    });
+    assert.ok(elapsed > 0.35 && elapsed < 0.7, "半速播放实际进度 " + elapsed);
+    for (const width of [320, 360, 748]) {
+      await page.setViewportSize({ width, height: 760 });
+      assert.ok(
+        await page
+          .locator(".ac-controls button")
+          .evaluateAll(
+            (nodes) =>
+              nodes.length === 3 &&
+              nodes.every((n) => n.scrollWidth <= n.clientWidth + 1),
+          ),
+      );
+    }
+    assert.equal(requests, 1);
+    assert.equal(await page.locator(".rating button").count(), 3);
+    const selectMode = async (name) => {
+      await page.locator(".ac-modes button", { hasText: name }).tap();
+      await page
+        .locator('.ac-modes [aria-pressed="true"]', { hasText: name })
+        .waitFor({ timeout: 4000 });
+    };
+    const hiddenEnglish = async () =>
+      assert.ok(
+        !(await page.locator(".ac-root").textContent()).includes("Flowers"),
+      );
+    await page.setViewportSize({ width: 320, height: 680 });
+    await selectMode("主动表达");
+    await hiddenEnglish();
+    assert.equal(await page.evaluate(() => window.view.player === null), true);
+    assert.match(await page.locator(".ac-prompt").textContent(), /花有再开时/);
+    await page.locator(".ac-compare").tap();
+    await page.waitForFunction(
+      () => window.view.player?.currentTime > 0.05,
+      null,
+      { timeout: 5000 },
+    );
+    await hiddenEnglish();
+    const field = page.locator(".ac-dictation");
+    const compare = async () => {
+      await field.tap();
+      await page.keyboard.insertText("Flowers can bloom again.");
+      await hiddenEnglish();
+      const compareButton = page.getByRole("button", { name: "对照答案" });
+      await compareButton.tap();
+      assert.match(await page.locator(".answer").textContent(), /Flowers may/);
+      assert.equal(await field.inputValue(), "Flowers can bloom again.");
+    };
+    await compare();
+    await selectMode("听力辨识");
+    assert.equal(await field.inputValue(), "");
+    await hiddenEnglish();
+    await compare();
+    await page.locator(".ac-clear").tap();
+    assert.equal(await field.inputValue(), "");
+    await hiddenEnglish();
+    assert.equal(requests, 1);
+    for (const width of [320, 360, 748]) {
+      await page.setViewportSize({ width, height: 740 });
+      assert.ok(
+        await page
+          .locator(".ac-modes button")
+          .evaluateAll(
+            (nodes) =>
+              nodes.length === 2 &&
+              nodes.every((n) => n.scrollWidth <= n.clientWidth + 1),
+          ),
+      );
+    }
+    await page.evaluate(() => window.plugin.audio.clear());
+    await page.evaluate(async () => {
+      const cache = window.plugin.audio;
+      const data = new Uint8Array(12 * 1024 * 1024);
+      data.set([255, 251]);
+      for (const key of ["first", "second", "third"])
+        await cache.putDisk(key, data.buffer);
+      if ((await cache.readDisk("first")) || !(await cache.readDisk("third")))
+        throw Error("缓存淘汰失败");
+    });
+    console.log(
+      "移动端尺寸模拟：两种练习及口述对照、真实语音、断网重播、缓存淘汰均通过",
+      {
+        duration,
+        requests,
+      },
+    );
+  } finally {
+    await browser.close();
+  }
+}
+test().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

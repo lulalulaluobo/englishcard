@@ -1,0 +1,9 @@
+node_modules/
+.token
+data.json
+demo/.obsidian/plugins/audio-cards/data.json
+demo/.obsidian/workspace*.json
+backups/
+worker/.wrangler/
+worker/.dev.vars
+.DS_Store

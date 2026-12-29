@@ -1,0 +1,12 @@
+{
+  "name": "audio-cards",
+  "version": "0.8.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.js",
+    "test": "node --test test.js"
+  },
+  "dependencies": {
+    "ts-fsrs": "5.2.3"
+  }
+}
