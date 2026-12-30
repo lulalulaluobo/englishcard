@@ -1,11 +1,10 @@
 const { fsrs, createEmptyCard } = require("ts-fsrs");
 // 打开随机间隔，避免同日创建的卡片永远在同一天到期。
 const scheduler = fsrs({ request_retention: 0.9, enable_fuzz: true });
-// 听力记忆稳定度达到该天数后，主动表达才会排入新卡；0 表示不锁定。
-const unlockDays = 7;
 // frontmatter 只保留最近的评分记录，排程本身只依赖 fsrs 字段。
 const historyLimit = 20;
 const roles = {
+  Emma: "女声",
   Guy: "男声",
   Andrew: "男声",
   Brian: "男声",
@@ -16,7 +15,6 @@ const roles = {
   Jenny: "女声",
   Aria: "女声",
   Ava: "女声",
-  Emma: "女声",
   Michelle: "女声",
   Ana: "童声",
 };
@@ -72,54 +70,38 @@ function decode(raw, parseYaml) {
 function scheduleFor(c, mode) {
   return mode === "listen" ? c.fsrs : c.practice?.[mode];
 }
-// 已开始表达练习的卡片不再回锁，避免听力遗忘后打断表达进度。
-function unlocked(c, unlock = unlockDays) {
-  return (
-    !(unlock > 0) ||
-    !!c.practice?.express?.reps ||
-    (!!c.fsrs?.reps && (c.fsrs.stability || 0) >= unlock)
-  );
-}
-function state(c, now = Date.now(), mode = "listen", unlock = unlockDays) {
+function state(c, now = Date.now(), mode = "listen") {
   const schedule = scheduleFor(c, mode);
   return c.paused
     ? "已暂停"
     : mode === "express" && !c.zh?.trim()
       ? "待翻译"
-      : mode === "express" && !unlocked(c, unlock)
-        ? "未解锁"
-        : !schedule?.reps
-          ? "新卡"
-          : schedule.due <= now
-            ? "到期"
-            : "待复习";
+      : !schedule?.reps
+        ? "新卡"
+        : schedule.due <= now
+          ? "到期"
+          : "待复习";
 }
-function queue(
-  cards,
-  skip,
-  now = Date.now(),
-  mode = "listen",
-  unlock = unlockDays,
-) {
+function queue(cards, skip, now = Date.now(), mode = "listen") {
   const rank = (c) => {
     const schedule = scheduleFor(c, mode);
     return schedule?.reps ? +schedule.due : Infinity;
   };
   return cards
     .filter(
-      (c) =>
-        !skip.has(c.id) &&
-        ["到期", "新卡"].includes(state(c, now, mode, unlock)),
+      (c) => !skip.has(c.id) && ["到期", "新卡"].includes(state(c, now, mode)),
     )
     .sort((a, b) => rank(a) - rank(b));
 }
 function preview(c, eventId, now = new Date(), mode = "listen") {
-  const options = scheduler.repeat(
-    scheduleFor(c, mode) || createEmptyCard(now),
-    now,
-  );
+  const current = scheduleFor(c, mode);
+  // 循环加练只记录本次自评，避免短时间重复评分推远正式复习日期。
+  const extra = mode === "express" && current?.reps && current.due > now;
+  const options = extra
+    ? null
+    : scheduler.repeat(current || createEmptyCard(now), now);
   return [1, 2, 3].map((rating) => {
-    const { card } = options[rating];
+    const card = extra ? current : options[rating].card;
     const event = { eventId, time: now, mode, rating };
     const schedule =
       mode === "listen"
@@ -218,9 +200,8 @@ module.exports = {
   decode,
   state,
   scheduleFor,
-  unlockDays,
   historyLimit,
-  unlocked,
+  wordKey,
   diffWords,
   queue,
   preview,

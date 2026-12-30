@@ -155,7 +155,7 @@ module.exports = class ManagePage {
     input.placeholder = "搜索英文或中文";
     input.value = this.search;
     const filter = el(line, "select");
-    for (const label of ["全部", "到期", "新卡", "已暂停", "待翻译", "未解锁"])
+    for (const label of ["全部", "到期", "新卡", "已暂停", "待翻译"])
       el(filter, "option", label);
     filter.value = this.filter;
     const list = el(body, "div");
@@ -166,12 +166,7 @@ module.exports = class ManagePage {
       missing = [];
       for (const r of this.records) {
         const c = r.c;
-        const status = state(
-          c,
-          Date.now(),
-          this.mode,
-          this.plugin.settings.unlockDays,
-        );
+        const status = state(c, Date.now(), this.mode);
         if (
           this.filter === "待翻译"
             ? !needsTranslation(c)
@@ -213,7 +208,7 @@ module.exports = class ManagePage {
         ).setAttribute("aria-label", "删除卡片");
       }
       batch.textContent = "批量补译 · " + missing.length;
-      batch.disabled = !missing.length;
+      batch.hidden = batch.disabled = !missing.length;
       if (!list.children.length) el(list, "p", "没有匹配的卡片");
     };
     input.oninput = filter.onchange = render;

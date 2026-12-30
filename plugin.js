@@ -1,5 +1,5 @@
 const { Plugin, Notice, parseYaml } = require("obsidian");
-const { voices, unlockDays } = require("./core");
+const { voices } = require("./core");
 const { AudioCache } = require("./cache");
 const { EdgeTtsProvider } = require("./edge");
 const { CardStore } = require("./src/store");
@@ -11,11 +11,9 @@ module.exports = class AudioCards extends Plugin {
     this.settings = {
       approved: "",
       autoTranslate: true,
-      unlockDays,
       ...(await this.loadData()),
     };
-    if (!Number.isFinite(this.settings.unlockDays))
-      this.settings.unlockDays = unlockDays;
+    delete this.settings.unlockDays;
     this.audio = new AudioCache(this.app.appId || this.app.vault.getName());
     this.edge = new EdgeTtsProvider();
     this.store = new CardStore(this.app.vault, parseYaml);

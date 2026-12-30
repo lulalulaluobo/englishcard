@@ -1,9 +1,9 @@
 {
   "id": "audio-cards",
   "name": "Audio Cards",
-  "version": "0.8.1",
+  "version": "0.11.0",
   "minAppVersion": "1.6.0",
-  "description": "听力辨识与主动表达，支持输入法口述、原句对照和独立复习排程。",
+  "description": "听力辨识与主动表达，支持口述对照、循环练习和 DeepSeek 造句与解析。",
   "author": "Audio Cards",
   "isDesktopOnly": false
 }

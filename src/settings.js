@@ -75,32 +75,10 @@ class Settings extends PluginSettingTab {
           }
         }),
       );
-    new Setting(this.containerEl)
-      .setName("主动表达解锁条件")
-      .setDesc(
-        "先听懂、再说出。听力记忆稳定度达到所选天数后，卡片才进入主动表达；已开始表达练习的卡片不受影响。",
-      )
-      .addDropdown((drop) =>
-        drop
-          .addOptions({
-            0: "不锁定，立即可练",
-            3: "稳定度 ≥ 3 天",
-            7: "稳定度 ≥ 7 天（推荐）",
-            14: "稳定度 ≥ 14 天",
-            21: "稳定度 ≥ 21 天",
-          })
-          .setValue(String(plugin.settings.unlockDays))
-          .onChange(async (value) => {
-            plugin.settings.unlockDays = Number(value);
-            await plugin.saveData(plugin.settings);
-            for (const view of views())
-              if (view.tab && !view.busy && !view.edit) view.go(view.tab, false);
-          }),
-      );
     const setting = new Setting(this.containerEl)
       .setName("DeepSeek API Key")
       .setDesc(
-        "翻译只发送英文原句，可能产生 API 费用。密钥保存在 Obsidian 密钥库。",
+        "翻译和 AI 造句会发送英文原句，继续造句会附带已生成的句型和场景。仅点「AI 解析」时发送本题中文、英文参考和你的回答文字。调用可能产生费用，密钥保存在 Obsidian 密钥库。",
       );
     if (!storage) {
       setting.setDesc("请升级 Obsidian 后配置翻译密钥。");

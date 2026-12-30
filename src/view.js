@@ -1,4 +1,5 @@
 // 卡片视图：生命周期、播放、标签切换与写入；各页面方法由独立模块混入。
+const { ExpressionDeck } = require("./deck");
 const { ItemView, Notice } = require("obsidian");
 const { notePath, commit } = require("../core");
 const { keyFor } = require("../cache");
@@ -26,6 +27,8 @@ class Cards extends ItemView {
     this.tab = 1;
     this.mode = "listen";
     this.rounds = new Map();
+    this.deck = new ExpressionDeck();
+    this.exercises = new Map();
     this.skip = new Set();
     this.done = 0;
     this.create = draft(this.plugin.settings.voice);
@@ -114,7 +117,7 @@ class Cards extends ItemView {
     if (bad) new Notice(bad + " 篇笔记无法识别，已略过");
     return records;
   }
-  async go(tab, auto = tab === 1 && this.tab !== 1) {
+  async go(tab, auto = tab === 1 && this.tab !== 1, step = 0) {
     if (this.busy || this.closed) return;
     this.stop();
     clearTimeout(this.timer);
@@ -144,7 +147,7 @@ class Cards extends ItemView {
     if (epoch !== this.epoch || this.closed) return;
     this.records = records;
     if (tab === 2) return this.manage();
-    this.review(auto);
+    this.review(auto, step);
   }
   async changeMode(next) {
     if (this.busy || this.mode === next || !Object.hasOwn(modes, next)) return;
@@ -157,7 +160,12 @@ class Cards extends ItemView {
     this.mode = next;
     this.skip = session?.skip ?? new Set();
     this.done = session?.done ?? 0;
-    this.current = session?.current ?? this.current;
+    // 刚听完切到主动表达，可以接着练同一句。已有表达轮次则回到原位。
+    this.current =
+      session?.current ??
+      (next === "express" && (this.player || this.finished)
+        ? this.current
+        : null);
     await this.go(1, true);
   }
   async lock(fn) {
@@ -197,7 +205,11 @@ class Cards extends ItemView {
     return synth(this, en, voice);
   }
 }
-for (const Page of [require("./review"), require("./form"), require("./manage")])
+for (const Page of [
+  require("./review"),
+  require("./form"),
+  require("./manage"),
+])
   for (const key of Object.getOwnPropertyNames(Page.prototype))
     if (key !== "constructor")
       Object.defineProperty(

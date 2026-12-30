@@ -1,28 +1,34 @@
 // 复习页：两种练习模式、播放控制、听写对照与评分。
 const { state, scheduleFor, diffWords, queue, preview } = require("../core");
 const { modes, reviewRates, uid } = require("./shared");
-const { el, icon, button } = require("./ui");
+const { el, icon, button, dictation } = require("./ui");
+const { expand } = require("./expand");
 module.exports = class ReviewPage {
-  review(auto) {
+  review(auto, step) {
     const body = this.body;
     const mode = this.mode;
     const config = modes[mode];
     const express = mode === "express";
     const cards = this.records.map((r) => r.c);
     const now = Date.now();
-    const unlock = this.plugin.settings.unlockDays;
-    const list = queue(cards, this.skip, now, mode, unlock);
-    const c = list.find((c) => c.id === this.current) || list[0];
+    const deck = express
+      ? this.deck.show(cards, step, now, this.current)
+      : null;
+    const list = express ? [] : queue(cards, this.skip, now);
+    const c = express
+      ? deck.card
+      : list.find((c) => c.id === this.current) || list[0];
     this.current = c?.id;
-    const line = el(body, "div", "", "line");
-    el(line, "h1", "英语练习");
+    const line = el(body, "header", "", "ac-review-header");
+    const selector = el(line, "div", "", "ac-modes");
     el(
       line,
       "small",
-      "已评 " + this.done + "　·　剩余 " + list.length + " 张",
+      express
+        ? "循环练习　·　已评 " + this.done
+        : "已评 " + this.done + "　·　剩余 " + list.length + " 张",
       "ac-count",
     );
-    const selector = el(body, "div", "", "ac-modes");
     selector.setAttribute("role", "group");
     selector.setAttribute("aria-label", "练习模式");
     for (const [key, details] of Object.entries(modes)) {
@@ -35,18 +41,7 @@ module.exports = class ReviewPage {
     const missing = express
       ? cards.filter((card) => state(card, now, mode) === "待翻译").length
       : 0;
-    const locked = express
-      ? cards.filter((card) => state(card, now, mode, unlock) === "未解锁")
-          .length
-      : 0;
     const translationHint = () => {
-      if (locked)
-        el(
-          body,
-          "small",
-          locked + " 张待解锁（听力稳定 ≥ " + unlock + " 天）",
-          "hint ac-locked",
-        );
       if (!missing) return;
       const hint = el(body, "div", "", "ac-missing");
       el(hint, "small", missing + " 张缺中文");
@@ -68,7 +63,7 @@ module.exports = class ReviewPage {
             : "开始英语练习",
       );
       const next = cards
-        .filter((card) => state(card, now, mode, unlock) === "待复习")
+        .filter((card) => state(card, now, mode) === "待复习")
         .map((card) => scheduleFor(card, mode).due)
         .sort((a, b) => a - b)[0];
       el(
@@ -79,9 +74,7 @@ module.exports = class ReviewPage {
           : missing
             ? "主动表达需要先有中文提示。"
             : cards.length
-              ? locked
-                ? "先在听力辨识里多复习几轮。"
-                : "可以切换到其他模式继续练习。"
+              ? "可以切换到其他模式继续练习。"
               : "创建第一张卡片，开始练习。",
       );
       if (next)
@@ -100,11 +93,34 @@ module.exports = class ReviewPage {
       return;
     }
     const record = this.records.find((r) => r.c === c);
-    const progress = el(body, "progress");
-    progress.max = this.done + list.length;
-    progress.value = this.done;
-    progress.setAttribute("aria-label", "本轮进度");
-    const panel = (this.panel = el(body, "div", "", "listen"));
+    if (express) {
+      const pager = el(line, "div", "", "line ac-pager");
+      pager.title = "本次已评 " + this.done + " 张";
+      const move = (direction) => {
+        if (pager.isConnected) return this.go(1, false, direction);
+      };
+      const jump = (name, direction) => {
+        const control = icon(
+          button(pager, "", () => move(direction), "ac-jump"),
+          direction < 0 ? "chevron-left" : "chevron-right",
+        );
+        control.title = name;
+        control.setAttribute("aria-label", name);
+      };
+      jump("上一张", -1);
+      el(pager, "small", deck.position + " / " + deck.total).setAttribute(
+        "aria-live",
+        "polite",
+      );
+      jump("下一张", 1);
+    } else {
+      const progress = el(body, "progress");
+      progress.max = this.done + list.length;
+      progress.value = this.done;
+      progress.setAttribute("aria-label", "本轮进度");
+    }
+    const source = express ? el(body, "div") : body;
+    const panel = (this.panel = el(source, "div", "", "listen"));
     if (express) {
       panel.classList.add("ac-express");
       el(panel, "h2", c.zh, "ac-prompt");
@@ -210,55 +226,35 @@ module.exports = class ReviewPage {
       );
     };
     updateSpeed();
-    icon(
-      button(controls, "本轮跳过", () => {
-        if (!this.busy) {
-          this.skip.add(c.id);
-          this.go(1, true);
-        }
-      }),
-      "skip-forward",
-    );
-    // 听写或口述内容只保存在本张卡片的输入框中，不传给语音、翻译或评分服务。
-    const comparison = el(body, "div", "", "ac-comparison");
-    const heading = el(comparison, "div", "", "line");
-    const label = icon(
-      el(heading, "label", express ? "我的口述" : "我的听写"),
-      express ? "speech" : "pencil-line",
-    );
-    const clear = button(
-      heading,
-      "清空",
-      () => {
-        field.value = "";
-        field.style.height = "";
-        clear.disabled = true;
-        showAnswer(false);
-        field.focus();
+    if (express) {
+      icon(
+        button(controls, "AI 造句", () => expand(this, source, c), "ac-expand"),
+        "sparkles",
+      );
+    } else
+      icon(
+        button(controls, "本轮跳过", () => {
+          if (!this.busy) {
+            this.skip.add(c.id);
+            this.go(1, true);
+          }
+        }),
+        "skip-forward",
+      );
+    const { comparison, field, answer } = dictation(
+      this,
+      source,
+      express ? "我的口述" : "我的听写",
+      express ? "口述或输入英文" : "输入听到的句子",
+      (cleared) => {
+        if (cleared) showAnswer(false);
+        else if (toggle.getAttribute("aria-expanded") === "true")
+          showAnswer(true, false);
+        else updateToggle(false);
       },
-      "ac-clear",
     );
-    clear.disabled = true;
-    const field = el(comparison, "textarea", "", "ac-dictation");
-    field.id = label.htmlFor = "ac-dictation-" + this.epoch;
-    field.lang = "en-US";
-    field.rows = 2;
-    field.spellcheck = false;
-    field.autocomplete = "off";
-    field.setAttribute("autocorrect", "off");
-    field.placeholder = express ? "口述或输入英文" : "输入听到的句子";
-    const answer = el(comparison, "div", "", "answer");
-    answer.id = "ac-answer-" + this.epoch;
     toggle.setAttribute("aria-controls", answer.id);
-    field.oninput = () => {
-      clear.disabled = !field.value;
-      field.style.height = "auto";
-      field.style.height = field.scrollHeight + "px";
-      const open = toggle.getAttribute("aria-expanded") === "true";
-      if (open) showAnswer(true, false);
-      else updateToggle(false);
-    };
-    const ratings = el(body, "div", "", "rating");
+    const ratings = el(source, "div", "", "rating");
     ratings.setAttribute("aria-label", config.rating);
     let options;
     config.labels.forEach((label, i) => {
@@ -271,7 +267,7 @@ module.exports = class ReviewPage {
           this.done++;
           this.current = null;
         });
-        await this.go(1, true);
+        await this.go(1, true, express ? 1 : 0);
       });
       icon(rate, ["frown", "meh", "smile"][i]);
     });

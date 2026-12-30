@@ -8,6 +8,31 @@ const root = doc.body;
 root.empty = () => root.replaceChildren();
 const errors = [];
 const translations = [];
+const exerciseCalls = [];
+let delayExercise, delayAnalysis;
+const analyses = [];
+const feedback = {
+  verdict: "意思准确",
+  tip: "这句话换种说法也很自然。",
+  meaning: "用另一种说法表达了相同的意思。",
+  grammar: "语法正确。",
+  naturalness: "口语自然。",
+  revision: "Another phrasing.",
+};
+const exerciseReply = (batch) => ({
+  pattern: "… may …, but …",
+  meaning: "前后对比",
+  keyword: "but（但是）",
+  items: ["工作", "旅行", "购物"].map((scene, i) => ({
+    scene: scene + batch,
+    words:
+      i === 1
+        ? ["toothache（牙痛）"]
+        : ["toothache（牙痛）", "opportunity（机会）", "miss（错过）"],
+    zh: "中文造句" + i,
+    en: "We may miss opportunity " + i + ", but life goes on.",
+  })),
+});
 let apiStatus = 200;
 let calls = 0,
   broken = false,
@@ -102,6 +127,33 @@ const obs = {
     if (opts.url.includes("api.deepseek.com")) {
       const body = JSON.parse(opts.body);
       const en = body.messages[1].content;
+      if (body.response_format?.type === "json_object") {
+        const data = JSON.parse(en);
+        if (Object.hasOwn(data, "attempt")) {
+          analyses.push(data);
+          if (delayAnalysis) await delayAnalysis;
+          return {
+            status: apiStatus,
+            json: {
+              choices: [{ message: { content: JSON.stringify(feedback) } }],
+            },
+          };
+        }
+        exerciseCalls.push(data);
+        if (delayExercise) await delayExercise;
+        return {
+          status: apiStatus,
+          json: {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify(exerciseReply(exerciseCalls.length)),
+                },
+              },
+            ],
+          },
+        };
+      }
       translations.push(en);
       assert.ok(files.some((f) => decode(f.raw, yaml.load).en === en));
       assert.equal(body.messages.length, 2);
@@ -134,8 +186,7 @@ async function click(s, twice = false) {
 async function run() {
   const p = new mod.exports();
   await p.onload();
-  // 模拟卡片都是新卡；此处验证两种模式的交互，不验证顺序解锁（见 test.js）。
-  p.settings.unlockDays = 0;
+  assert.equal(p.settings.voice, "en-US-EmmaNeural");
   p.edge.synthesize = async (text, opts) => {
     calls++;
     if (broken) throw Error("network");
@@ -191,6 +242,7 @@ async function run() {
   assert.ok(!files[5].raw.includes(".mp3"));
   broken = false;
   assert.equal(decode(files[5].raw, yaml.load).zh, "译文");
+  assert.equal(decode(files[5].raw, yaml.load).voice, "en-US-EmmaNeural");
   assert.ok(files[5].raw.trimEnd().endsWith("译文"));
   assert.deepEqual(translations, [sample]);
   await click("开始复习");
@@ -341,9 +393,166 @@ async function run() {
   assert.ok(!root.textContent.includes(sample));
   assert.equal(root.querySelector(".ac-prompt").textContent, "中文");
   assert.equal(root.querySelector(".ac-dictation").value, "");
+  const firstExpress = view.current;
+  assert.equal(firstExpress, hearingId);
+  await click("上一张");
+  assert.notEqual(view.current, firstExpress);
+  await click("下一张");
+  assert.equal(view.current, firstExpress);
   const expressionEntry = dictate("My own English.");
-  await click("对照答案");
+  app.secretStorage = null;
+  await click("AI 造句");
+  assert.match(root.textContent, /DeepSeek API Key/);
+  app.secretStorage = { getSecret: () => "mock" };
+  await click("重试", true);
+  assert.equal(exerciseCalls.length, 1);
+  const sourceText = decode(
+    files.find((f) => f.path.endsWith("/" + firstExpress + ".md")).raw,
+    yaml.load,
+  ).en;
+  assert.deepEqual(exerciseCalls[0], { original: sourceText, avoid: [] });
+  assert.ok(!root.textContent.includes(sourceText));
+  assert.equal(root.querySelector(".ac-original"), null);
+  await click("听原句");
+  assert.equal(playing, 1);
+  view.player.onended();
+  assert.equal(playing, 0);
+  const structure = root.querySelector(".ac-structure");
+  assert.equal(structure.hidden, true);
+  await click("核心句型");
+  assert.equal(structure.hidden, false);
+  assert.match(structure.textContent, /前后对比/);
+  await click("核心句型");
+  assert.equal(structure.hidden, true);
+  assert.match(root.textContent, /中文造句0/);
+  const visibleWords = () =>
+    [...root.querySelectorAll(".ac-word")].map(
+      (node) =>
+        node.firstChild.textContent +
+        (node.querySelector("small")
+          ? "（" + node.lastChild.textContent + "）"
+          : ""),
+    );
+  assert.equal(root.querySelector(".ac-hint-toggle"), null);
+  assert.deepEqual(visibleWords(), ["opportunity（机会）", "miss（错过）"]);
+  assert.ok(!root.textContent.includes("牙痛"));
+  assert.ok(!root.textContent.includes("We may miss"));
+  const analyzeButton = root.querySelector(".ac-analyze");
+  assert.ok(analyzeButton.disabled);
+  dictate("中文");
+  assert.ok(analyzeButton.disabled);
+  const practiceEntry = dictate("My own attempt.");
+  assert.equal(analyses.length, 0);
+  assert.equal(analyzeButton.disabled, false);
+  await click("AI 解析", true);
+  assert.deepEqual(analyses, [
+    {
+      zh: "中文造句0",
+      reference: exerciseReply(1).items[0].en,
+      attempt: "My own attempt.",
+    },
+  ]);
+  assert.ok(!root.textContent.includes("We may miss"));
+  assert.match(root.textContent, /意思准确/);
+  assert.match(root.textContent, /Another phrasing/);
+  assert.match(root.querySelector(".ac-takeaway").textContent, /换种说法/);
+  assert.ok(root.querySelector(".ac-analysis-notes").hidden);
+  await click("详细解析");
+  assert.ok(!root.querySelector(".ac-analysis-notes").hidden);
+  assert.ok(root.querySelector(".ac-takeaway").hidden);
+  await click("收起详情");
+  assert.ok(root.querySelector(".ac-analysis-notes").hidden);
+  await click("收起解析");
+  assert.ok(!root.textContent.includes("意思准确"));
+  await click("查看解析");
+  assert.equal(analyses.length, 1);
+  assert.equal(practiceEntry.value, "My own attempt.");
+  await click("查看参考");
+  assert.match(root.textContent, /We may miss/);
+  assert.equal(practiceEntry.value, "My own attempt.");
+  assert.ok(!root.textContent.includes("意思准确"));
+  await click("查看解析");
+  assert.equal(analyses.length, 1);
+  assert.equal(root.querySelector(".answer").textContent, "");
+  await click("查看参考");
+  await click("听参考句");
+  assert.equal(playing, 1);
+  dictate("New sentence.");
+  assert.ok(!root.textContent.includes("意思准确"));
+  apiStatus = 402;
+  await click("AI 解析");
+  assert.match(root.textContent, /余额不足/);
+  assert.equal(practiceEntry.value, "New sentence.");
+  apiStatus = 200;
+  await click("重试解析");
+  assert.match(root.textContent, /意思准确/);
+  await click("清空");
+  assert.ok(analyzeButton.disabled);
+  assert.equal(root.querySelector(".ac-feedback").textContent, "");
+  let releaseReply;
+  delayAnalysis = new Promise((resolve) => {
+    releaseReply = resolve;
+  });
+  dictate("Old answer.");
+  await click("AI 解析");
+  assert.ok(analyzeButton.disabled);
+  dictate("Edited while waiting.");
+  releaseReply();
+  await tick();
+  assert.ok(!root.textContent.includes("意思准确"));
+  assert.equal(analyzeButton.disabled, false);
+  delayAnalysis = new Promise((resolve) => {
+    releaseReply = resolve;
+  });
+  await click("AI 解析");
+  await click("再练一句", true);
+  releaseReply();
+  await tick();
+  assert.ok(!root.textContent.includes("意思准确"));
+  assert.equal(playing, 0);
+  assert.equal(root.querySelector(".ac-dictation").value, "");
+  assert.ok(!root.textContent.includes("We may miss"));
+  assert.match(root.textContent, /中文造句1/);
+  assert.equal(root.querySelector(".ac-hint-toggle"), null);
+  assert.deepEqual(visibleWords(), ["miss"]);
+  assert.ok(!root.textContent.includes("牙痛"));
+  await click("再练一句");
+  assert.equal(exerciseCalls.length, 1);
+  assert.deepEqual(visibleWords(), ["opportunity（机会）", "miss（错过）"]);
+  apiStatus = 402;
+  dictate("Do not send me.");
+  await click("再生成", true);
+  assert.match(root.textContent, /余额不足/);
+  assert.equal(root.querySelector(".ac-dictation").value, "Do not send me.");
+  apiStatus = 200;
+  await click("再生成");
+  assert.deepEqual(exerciseCalls[2].avoid, ["工作1", "旅行1", "购物1"]);
+  assert.ok(!JSON.stringify(exerciseCalls).includes("Do not send me."));
+  assert.ok(!JSON.stringify(analyses).includes("Do not send me."));
+  assert.ok(
+    !JSON.stringify([...view.exercises.values()]).includes("My own attempt."),
+  );
+  assert.match(root.textContent, /工作3/);
+  await click("返回原卡");
   assert.equal(expressionEntry.value, "My own English.");
+  await click("AI 造句");
+  assert.equal(exerciseCalls.length, 3);
+  await click("下一张");
+  assert.notEqual(view.current, firstExpress);
+  let release;
+  delayExercise = new Promise((resolve) => {
+    release = resolve;
+  });
+  await click("AI 造句");
+  await click("上一张");
+  release();
+  await tick();
+  assert.equal(view.current, firstExpress);
+  assert.equal(root.querySelector(".ac-practice"), null);
+  assert.ok(!root.textContent.includes("中文造句"));
+  const restored = dictate("My own English.");
+  await click("对照答案");
+  assert.equal(restored.value, "My own English.");
   assert.ok(root.textContent.includes(sample));
   assert.equal(playing, 0);
   await click("收起答案");
