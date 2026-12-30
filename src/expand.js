@@ -3,8 +3,12 @@ const { generateExercises } = require("./services");
 const { attachFeedback } = require("./feedback");
 
 // 在原卡位置练习，不覆盖原卡输入或评分。只缓存最近 20 张卡的题目，不缓存口述。
-function expand(view, source, card) {
+function expand(view, source, record) {
   if (view.busy || !source.isConnected) return;
+  const card = record.c;
+  const base = view.attempt;
+  base.finish();
+  view.attempt = null;
   const key = JSON.stringify([card.id, card.en]);
   const cache = view.exercises;
   const session = cache.get(key) || { index: 0 };
@@ -35,6 +39,8 @@ function expand(view, source, card) {
       "返回原卡",
       () => {
         if (!active()) return;
+        view.attempt?.finish();
+        view.attempt = base;
         view.stop();
         view.finished = false;
         back.remove();
@@ -114,9 +120,11 @@ function expand(view, source, card) {
     }
     panel.hidden = false;
     task.append(panel);
-    const { field, answer } = dictation(
+    const { field, answer, attempt } = dictation(
       view,
       task,
+      record,
+      "sentence",
       "我的造句",
       "用自己的话说，或输入英文",
       (cleared) => {
@@ -140,11 +148,15 @@ function expand(view, source, card) {
       actions,
       active,
       () => reveal(false),
+      attempt,
     );
     toggle.setAttribute("aria-controls", answer.id);
     toggle.setAttribute("aria-expanded", "false");
     function reveal(open) {
-      if (open) feedback.hide();
+      if (open) {
+        attempt.finish();
+        feedback.hide();
+      }
       toggle.setAttribute("aria-expanded", String(open));
       toggle.textContent = open ? "收起参考" : "查看参考";
       answer.replaceChildren();
@@ -170,6 +182,7 @@ function expand(view, source, card) {
         more ? "再生成 3 句" : "再练一句",
         () => {
           if (!next.isConnected || session.pending) return;
+          attempt.finish();
           view.stop();
           if (more) return load(next);
           session.index++;
@@ -197,6 +210,7 @@ function expand(view, source, card) {
     try {
       await session.pending;
       if (!active()) return;
+      view.attempt?.finish();
       message.replaceChildren();
       show();
       if (next && scroll) scroll.scrollTop = 0;

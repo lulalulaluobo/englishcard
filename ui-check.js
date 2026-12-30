@@ -187,6 +187,7 @@ async function run() {
   const p = new mod.exports();
   await p.onload();
   assert.equal(p.settings.voice, "en-US-EmmaNeural");
+  assert.equal(p.settings.dailySize, 5);
   p.edge.synthesize = async (text, opts) => {
     calls++;
     if (broken) throw Error("network");
@@ -399,6 +400,18 @@ async function run() {
   assert.notEqual(view.current, firstExpress);
   await click("下一张");
   assert.equal(view.current, firstExpress);
+  const scope = async (value) => {
+    const select = root.querySelector(".ac-scope select");
+    select.value = value;
+    await select.onchange();
+  };
+  await scope("all");
+  assert.equal(view.current, firstExpress);
+  const getCard = (id) =>
+    decode(files.find((f) => f.path.endsWith("/" + id + ".md")).raw, yaml.load);
+  const stats = () => getCard(firstExpress).attempts;
+  assert.equal(stats().listen.count, 2);
+  assert.equal(stats().express, undefined);
   const expressionEntry = dictate("My own English.");
   app.secretStorage = null;
   await click("AI 造句");
@@ -437,6 +450,8 @@ async function run() {
   assert.deepEqual(visibleWords(), ["opportunity（机会）", "miss（错过）"]);
   assert.ok(!root.textContent.includes("牙痛"));
   assert.ok(!root.textContent.includes("We may miss"));
+  assert.equal(stats().express.count, 1);
+  assert.equal(stats().sentence, undefined);
   const analyzeButton = root.querySelector(".ac-analyze");
   assert.ok(analyzeButton.disabled);
   dictate("中文");
@@ -445,6 +460,8 @@ async function run() {
   assert.equal(analyses.length, 0);
   assert.equal(analyzeButton.disabled, false);
   await click("AI 解析", true);
+  assert.equal(stats().sentence.count, 1);
+  assert.equal(root.querySelector(".ac-saved").textContent, "已记录");
   assert.deepEqual(analyses, [
     {
       zh: "中文造句0",
@@ -486,7 +503,9 @@ async function run() {
   apiStatus = 200;
   await click("重试解析");
   assert.match(root.textContent, /意思准确/);
+  assert.equal(stats().sentence.count, 1);
   await click("清空");
+  assert.equal(root.querySelector(".ac-saved").textContent, "");
   assert.ok(analyzeButton.disabled);
   assert.equal(root.querySelector(".ac-feedback").textContent, "");
   let releaseReply;
@@ -534,6 +553,8 @@ async function run() {
   );
   assert.match(root.textContent, /工作3/);
   await click("返回原卡");
+  assert.equal(stats().express.count, 1);
+  assert.equal(stats().sentence.count, 3);
   assert.equal(expressionEntry.value, "My own English.");
   await click("AI 造句");
   assert.equal(exerciseCalls.length, 3);
@@ -559,8 +580,29 @@ async function run() {
   await click("听英文对照");
   assert.equal(playing, 1);
   assert.deepEqual(
-    files.map((f) => f.raw),
-    beforeModes,
+    files
+      .filter((f, i) => f.raw !== beforeModes[i])
+      .map((f) => decode(f.raw, yaml.load).id),
+    [hearingId],
+  );
+  const { attempts: recorded, ...ungradedCard } = getCard(hearingId);
+  assert.equal(recorded.express.count, 2);
+  assert.equal(recorded.sentence.count, 3);
+  assert.deepEqual(
+    ungradedCard,
+    decode(
+      beforeModes[
+        files.findIndex((f) => f.path.endsWith("/" + hearingId + ".md"))
+      ],
+      yaml.load,
+    ),
+  );
+  assert.ok(
+    !files.some((f) =>
+      /Edited while|New sentence|Do not send me|Old answer|My own attempt/.test(
+        f.raw,
+      ),
+    ),
   );
   await click("流畅表达", true);
   assert.equal(playing, 0);
@@ -573,6 +615,7 @@ async function run() {
     files.find((f) => f.path.endsWith("/" + hearingId + ".md")).raw,
     yaml.load,
   );
+  assert.deepEqual(scored.attempts, recorded);
   assert.equal(scored.fsrs.reps, 0);
   assert.deepEqual(
     scored.history.map((event) => event.mode),
@@ -583,8 +626,84 @@ async function run() {
   assert.equal(view.done, 1);
   assert.ok(!root.textContent.includes(sample));
   await click("主动表达");
-  assert.equal(view.current, expressionId);
+  assert.notEqual(view.current, firstExpress);
+  assert.equal(view.scope, "daily");
+  assert.equal(root.querySelector(".ac-daily-progress").value, 1);
   assert.equal(playing, 0);
+  files.splice(
+    0,
+    files.length,
+    ...Array.from({ length: 9 }, (_, i) => ({
+      path: "AudioCards/Cards/daily" + i + ".md",
+      parent: files[0].parent,
+      raw: encode(fresh("daily" + i, sample + i, "译文" + i)),
+    })),
+  );
+  view.dailyDeck = new view.dailyDeck.constructor(app);
+  view.current = null;
+  await view.go(1, false);
+  const progress = () => root.querySelector(".ac-pager small")?.textContent;
+  assert.equal(progress(), "1 / 5");
+  const today = view.current;
+  const ungraded = files.map((f) => f.raw);
+  await scope("all");
+  assert.equal(progress(), "1 / 9");
+  await click("下一张");
+  await scope("daily");
+  assert.equal(view.current, today);
+  assert.deepEqual(
+    files.map((f) => f.raw),
+    ungraded,
+  );
+  assert.equal(root.querySelector(".ac-scope small").textContent, "尚未练过");
+  const seen = new Set();
+  for (let i = 0; i < 5; i++) {
+    seen.add(view.current);
+    assert.equal(root.querySelector(".ac-daily-progress").value, i);
+    const id = view.current;
+    if (i === 0) {
+      dictate("I answered without grading.");
+      await click("下一张");
+      assert.equal(getCard(id).attempts.express.count, 1);
+      assert.equal(getCard(id).practice, undefined);
+      assert.equal(getCard(id).history.length, 0);
+    } else if (i === 1) {
+      await click("AI 造句");
+      dictate("Just a sentence.");
+      await click("再练一句");
+      dictate("Another sentence.");
+      await click("上一张");
+      assert.equal(getCard(id).attempts.sentence.count, 2);
+      assert.equal(getCard(id).history.length, 0);
+    } else if (i === 2) {
+      dictate("Only count once.");
+      failWrite = true;
+      await click("流畅表达");
+      assert.equal(view.current, id);
+      assert.equal(getCard(id).attempts, undefined);
+      failWrite = false;
+      await click("流畅表达", true);
+      assert.equal(getCard(id).history.length, 1);
+      assert.equal(getCard(id).attempts.express.count, 1);
+    } else {
+      await click("流畅表达");
+      assert.equal(getCard(id).attempts, undefined);
+    }
+  }
+  assert.equal(seen.size, 5);
+  assert.ok(
+    root.querySelector(".ac-day-end").textContent.includes("今日精选已完成"),
+  );
+  assert.equal(root.querySelector(".rating"), null);
+  await click("练习全部卡片");
+  assert.match(progress(), /\/ 9$/);
+  await scope("daily");
+  assert.ok(root.querySelector(".ac-day-end"));
+  await click("管理");
+  assert.ok(root.textContent.includes("练习 2 次"));
+  await click(sample + "0");
+  assert.ok(root.querySelector(".ac-stats").textContent.includes("口述 1 次"));
+  view.edit = null;
   files.splice(0, files.length, {
     path: "AudioCards/Cards/blank.md",
     parent: files[0].parent,
@@ -596,11 +715,34 @@ async function run() {
   await click("去补译");
   assert.equal(view.filter, "待翻译");
   assert.equal(root.querySelectorAll(".item").length, 1);
-  await view.onClose();
+  // 多次操作连在一起，写入慢于切题或关闭时也不丢次数。
+  files[0].raw = encode(fresh("blank", sample, "译文"));
+  view.dailyDeck = new view.dailyDeck.constructor(app);
+  await view.go(1, false);
+  const processNote = app.vault.process;
+  let unblock;
+  const waiting = new Promise((resolve) => {
+    unblock = resolve;
+  });
+  app.vault.process = async (file, fn) => {
+    await waiting;
+    return processNote(file, fn);
+  };
+  dictate("A first attempt.");
+  await click("对照答案");
+  await click("清空");
+  dictate("A second attempt.");
+  const closing = view.onClose();
+  unblock();
+  await closing;
+  assert.equal(getCard("blank").attempts.express.count, 2);
+  assert.equal(getCard("blank").history.length, 0);
+  assert.ok(!files[0].raw.includes("attempt."));
   assert.equal(playing, 0);
   console.log("UI checks passed");
 }
 run().catch((e) => {
+  clearTimeout(view?.timer);
   console.error(errors, e);
   process.exitCode = 1;
 });

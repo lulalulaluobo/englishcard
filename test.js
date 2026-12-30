@@ -166,6 +166,212 @@ test("跨轮不连出同一张，已听原句可以优先练", () => {
     assert.equal(deck.show([a, b], 1, now).card, a);
   }
 });
+const { DailyExpressionDeck } = require("./src/daily");
+const { addAttempt, activity } = require("./src/attempts");
+const noon = +new Date(2026, 3, 10, 12);
+const day = 86400000;
+const poolOf = (n) =>
+  Array.from({ length: n }, (_, i) =>
+    fresh("d" + i, sample + i, "中文", undefined, new Date(noon - day)),
+  );
+function spokenCard(id, rating, reps = 5, daysAgo = 2, deadline = noon) {
+  const time = new Date(noon - daysAgo * day);
+  return {
+    ...fresh(id, sample, "中文", undefined, time),
+    history: [{ mode: "express", time, rating }],
+    practice: { express: { reps, last_review: time, due: new Date(deadline) } },
+  };
+}
+test("精选使用独立的表达评分，困难、低频和久未练的卡优先，留一张新卡", () => {
+  const pool = [
+    spokenCard("often", 3, 14),
+    spokenCard("rare", 3, 1),
+    spokenCard("older", 3, 14, 25),
+    spokenCard("stuck", 2),
+    spokenCard("hard", 1),
+    spokenCard("future", 1, 1, 5, noon + 1000),
+    { ...spokenCard("paused", 1), paused: true },
+    { ...spokenCard("blank", 1), zh: "  " },
+    ...poolOf(3),
+  ];
+  pool[0].history.push({ mode: "listen", rating: 1, time: new Date(noon) });
+  const deck = new DailyExpressionDeck({});
+  const result = Array.from({ length: 5 }, (_, i) =>
+    deck.show(pool, i ? 1 : 0, noon),
+  );
+  assert.deepEqual(
+    result.map((x) => x.card.id),
+    ["hard", "stuck", "older", "rare", "d0"],
+  );
+  assert.equal(result[0].reason, "上次没说出");
+  assert.equal(result[0].eligible, 9);
+  assert.equal(deck.show(pool, 1, noon).position, 1);
+  assert.equal(deck.show(pool, -1, noon).position, 5);
+});
+test("同日重开恢复名单和位置，评完不补位，跨过本地午夜才开始新一轮", () => {
+  const pool = poolOf(12);
+  const store = new Map();
+  const app = {
+    loadLocalStorage: (k) => store.get(k),
+    saveLocalStorage: (k, v) => store.set(k, structuredClone(v)),
+  };
+  const deck = new DailyExpressionDeck(app);
+  const turn = (step = 0) => deck.show(pool, step, noon, "d8", 3);
+  assert.equal(turn().card.id, "d8");
+  const second = turn(1).card;
+  assert.equal(
+    new DailyExpressionDeck(app).show([...pool].reverse(), 0, noon, "d7", 3)
+      .card,
+    second,
+  );
+  const selected = new Set();
+  for (let i = 0; i < 3; i++) {
+    const c = turn().card;
+    selected.add(c.id);
+    pool[pool.indexOf(c)] = preview(
+      c,
+      "score" + i,
+      new Date(noon),
+      "express",
+    )[0].next;
+    const result = turn(1);
+    assert.deepEqual(
+      [result.completed, result.total, result.size],
+      [i + 1, 2 - i, 3],
+    );
+  }
+  assert.equal(selected.size, 3);
+  const before = new DailyExpressionDeck(app).show(
+    pool,
+    0,
+    +new Date(2026, 3, 10, 23, 59),
+    null,
+    3,
+  );
+  assert.equal(before.card, undefined);
+  assert.equal(before.completed, 3);
+  const after = deck.show(pool, 0, +new Date(2026, 3, 11, 0, 0), null, 3);
+  assert.ok(selected.has(after.card.id));
+  assert.equal(after.completed, 0);
+  assert.equal(after.total, 3);
+});
+test("只翻卡不写入评分，次日优先轮换未练的新句子", () => {
+  const pool = poolOf(10);
+  const deck = new DailyExpressionDeck({});
+  const first = deck.show(pool, 0, noon, null, 100);
+  assert.equal(first.size, 5);
+  const today = new Set(
+    Array.from({ length: 5 }, () => deck.show(pool, 1, noon).card.id),
+  );
+  const tomorrow = Array.from(
+    { length: 5 },
+    (_, i) => deck.show(pool, i ? 1 : 0, noon + day, first.card.id).card.id,
+  );
+  assert.equal(new Set([...today, ...tomorrow]).size, 10);
+  assert.ok(pool.every((c) => c.history.length === 0));
+});
+test("暂停、删除、调整每日数量和补译，已完成的评分仍计入上限", () => {
+  const pool = poolOf(12);
+  const deck = new DailyExpressionDeck({});
+  const turn = (limit = 5, step = 0) =>
+    deck.show(pool, step, noon, undefined, limit);
+  turn().card.paused = true;
+  pool.splice(1, 1);
+  assert.equal(turn().total, 5);
+  assert.equal(turn(8).size, 8);
+  assert.equal(turn(10).size, 10);
+  const c = turn(10, -1).card;
+  pool[pool.indexOf(c)] = preview(
+    c,
+    "rated",
+    new Date(noon),
+    "express",
+  )[2].next;
+  assert.equal(turn(3).total, 2);
+  assert.equal(turn(3).completed, 1);
+  assert.equal(turn(5).total, 4);
+  const later = spokenCard("later", 3, 8, 3, noon + 1000);
+  const empty = new DailyExpressionDeck({});
+  assert.equal(empty.show([later], 0, noon).nextDue, noon + 1000);
+  assert.equal(empty.show([later], 0, noon + 1000).card, later);
+  assert.equal(empty.show([{ ...later, zh: "" }], 0, noon).eligible, 0);
+  assert.equal(empty.show([later], 0, noon + 1000).size, 1);
+});
+test("新旧卡独立累计听写、口述与造句，保留正文、历史和两套排程", () => {
+  const when = new Date(noon);
+  const rated = preview(poolOf(1)[0], "rating", when, "express")[2].next;
+  for (const version of [1, 2]) {
+    const card = { ...rated, version };
+    assert.equal(activity(card, "express").count, 0);
+    const raw = encode(card) + "\n附加笔记";
+    let practiced = addAttempt(card, "listen", when);
+    practiced = addAttempt(practiced, "sentence", when);
+    for (let i = 1; i <= 25; i++)
+      practiced = addAttempt(practiced, "express", new Date(noon + i));
+    const saved = commit(raw, raw, practiced, card);
+    assert.equal(
+      saved.slice(saved.indexOf("\n---\n")),
+      raw.slice(raw.indexOf("\n---\n")),
+    );
+    const read = decode(saved, parse);
+    assert.deepEqual(activity(read, "listen"), { count: 1, last: noon });
+    assert.deepEqual(activity(read, "express"), {
+      spoken: 25,
+      sentences: 1,
+      count: 26,
+      last: noon + 25,
+    });
+    const { attempts, ...unchanged } = read;
+    assert.deepEqual(unchanged, decode(raw, parse));
+    const extra = preview(read, "more", new Date(noon + 30), "express")[0].next;
+    assert.deepEqual(extra.attempts, read.attempts);
+    assert.equal(extra.history.length, 2);
+    assert.equal(card.attempts, undefined);
+  }
+});
+test("主动表达练过就算当天完成，听写不抵扣。次日按实际练习次数和最近时间选题", () => {
+  const [a, b, c, d, e] = poolOf(5);
+  const practice = (card, ago, kind = "sentence") =>
+    addAttempt(card, kind, new Date(noon - day * ago));
+  const pool = [
+    practice(practice(a, 8), 7),
+    practice(b, 2),
+    practice(c, 5, "express"),
+    practice(d, 0, "listen"),
+    practice(e, 0),
+  ];
+  const deck = new DailyExpressionDeck({});
+  const turn = (step = 0) => deck.show(pool, step, noon, null, 3);
+  assert.equal(turn().card.id, d.id);
+  assert.equal(turn(1).card.id, c.id);
+  assert.equal(turn(1).card.id, b.id);
+  pool[1] = practice(pool[1], 0);
+  assert.equal(turn(-1).card.id, c.id);
+  assert.equal(turn().completed, 1);
+  pool[2] = practice(pool[2], 0, "express");
+  pool[3] = practice(pool[3], 0, "express");
+  assert.equal(turn().total, 0);
+  assert.equal(turn().completed, 3);
+  const tomorrow = deck.show(pool, 0, noon + day, null, 3);
+  assert.equal(tomorrow.total, 3);
+  assert.equal(tomorrow.completed, 0);
+  assert.equal(tomorrow.reason, "尚未自评");
+  // d、e 次数和时间相同，e 昨天没有入选，优先轮到它。
+  assert.equal(tomorrow.card.id, e.id);
+});
+test("到期和自评相同的表达优先安排实际练习次数更少的卡", () => {
+  const low = spokenCard("low", 2);
+  const high = addAttempt(
+    spokenCard("high", 2),
+    "sentence",
+    new Date(noon - 3 * day),
+  );
+  assert.equal(
+    new DailyExpressionDeck({}).show([high, low], 0, noon).card,
+    low,
+  );
+  assert.equal(new ExpressionDeck().show([high, low], 0, noon).card, low);
+});
 test("AI 造句拒绝缺少参考、重复原句、跨批重复场景与异常字段", () => {
   const raw = {
     pattern: "may … but …",

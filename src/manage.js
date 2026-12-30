@@ -2,6 +2,7 @@
 const { Modal, Notice } = require("obsidian");
 const { audioPath, notePath, state } = require("../core");
 const { keyFor } = require("../cache");
+const { activity } = require("./attempts");
 const { modes, hasKey, needsTranslation } = require("./shared");
 const { el, icon, button } = require("./ui");
 module.exports = class ManagePage {
@@ -192,12 +193,11 @@ module.exports = class ManagePage {
           "item",
         );
         el(item, "span", c.en);
-        el(
-          item,
-          "small",
-          status +
-            (needsTranslation(c) && status !== "待翻译" ? " · 待翻译" : ""),
-        );
+        const stats = activity(c, this.mode);
+        const info = [status === "新卡" && stats.count ? "未自评" : status];
+        if (needsTranslation(c) && status !== "待翻译") info.push("待翻译");
+        if (stats.count) info.push("练习 " + stats.count + " 次");
+        el(item, "small", info.join(" · "));
         icon(
           button(row, "", () => this.play(c), "light"),
           "volume-2",

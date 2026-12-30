@@ -1,5 +1,6 @@
 // 轻量 DOM 构造：按钮动作出错时统一以 Notice 提示。
 const { setIcon, Notice } = require("obsidian");
+const { hasEnglish } = require("./shared");
 function el(parent, tag, text = "", cls = "") {
   const node = parent.ownerDocument.createElement(tag);
   node.className = cls;
@@ -23,18 +24,42 @@ function button(parent, text, action, cls = "") {
   return b;
 }
 // 口述由系统输入法完成。插件不录音，造句页可主动提交文字进行解析。
-function dictation(view, parent, title, placeholder, onChange) {
+function dictation(view, parent, record, kind, title, placeholder, onChange) {
   const comparison = el(parent, "div", "", "ac-comparison");
   const heading = el(comparison, "div", "", "line");
   const label = icon(
     el(heading, "label", title),
     view.mode === "express" ? "speech" : "pencil-line",
   );
+  const saved = el(label, "small", "", "ac-saved");
+  saved.setAttribute("role", "status");
+  // 一次作答只写一次，清空重练或切到新题后重新计数。
+  let write;
+  const reset = () => {
+    write = undefined;
+    saved.textContent = "";
+  };
+  const attempt = {
+    finish() {
+      if (write) return write;
+      if (!hasEnglish(field.value)) return true;
+      const pending = view.saveAttempt(record, kind);
+      write = pending;
+      pending.then((ok) => {
+        if (write !== pending) return;
+        if (ok) saved.textContent = "已记录";
+        else write = undefined;
+      });
+      return pending;
+    },
+  };
+  view.attempt = attempt;
   const clear = button(
     heading,
     "清空",
     () => {
       field.value = "";
+      reset();
       field.style.height = "";
       clear.disabled = true;
       onChange(true);
@@ -53,12 +78,13 @@ function dictation(view, parent, title, placeholder, onChange) {
   field.placeholder = placeholder;
   field.oninput = () => {
     clear.disabled = !field.value;
+    if (!field.value.trim()) reset();
     field.style.height = "auto";
     field.style.height = field.scrollHeight + "px";
     onChange(false);
   };
   const answer = el(comparison, "div", "", "answer");
   answer.id = "ac-answer-" + view.epoch;
-  return { comparison, field, answer };
+  return { comparison, field, answer, attempt };
 }
 module.exports = { el, icon, button, dictation };

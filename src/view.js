@@ -1,5 +1,7 @@
 // 卡片视图：生命周期、播放、标签切换与写入；各页面方法由独立模块混入。
 const { ExpressionDeck } = require("./deck");
+const { DailyExpressionDeck } = require("./daily");
+const { addAttempt } = require("./attempts");
 const { ItemView, Notice } = require("obsidian");
 const { notePath, commit } = require("../core");
 const { keyFor } = require("../cache");
@@ -28,7 +30,10 @@ class Cards extends ItemView {
     this.mode = "listen";
     this.rounds = new Map();
     this.deck = new ExpressionDeck();
+    this.dailyDeck = new DailyExpressionDeck(this.app);
+    this.scope = "daily";
     this.exercises = new Map();
+    this.writing = Promise.resolve(true);
     this.skip = new Set();
     this.done = 0;
     this.create = draft(this.plugin.settings.voice);
@@ -44,6 +49,9 @@ class Cards extends ItemView {
     this.stop();
     clearTimeout(this.timer);
     this.plugin.syncMobileChrome?.();
+    this.attempt?.finish();
+    this.attempt = null;
+    await this.writing;
   }
   stop() {
     this.playId = (this.playId || 0) + 1;
@@ -119,12 +127,15 @@ class Cards extends ItemView {
   }
   async go(tab, auto = tab === 1 && this.tab !== 1, step = 0) {
     if (this.busy || this.closed) return;
+    this.attempt?.finish();
+    this.attempt = null;
     this.stop();
     clearTimeout(this.timer);
     this.panel = this.cue = null;
     this.startReview = null;
     this.speedIndex = 0;
     this.finished = false;
+    if (tab === 1 && this.tab !== 1) this.scope = "daily";
     this.tab = tab;
     const epoch = (this.epoch = uid());
     this.contentEl.empty();
@@ -143,6 +154,8 @@ class Cards extends ItemView {
       if (i === tab) tabButton.setAttribute("aria-current", "page");
     });
     if (tab === 0) return this.form(this.create);
+    await this.writing;
+    if (epoch !== this.epoch || this.closed) return;
     const records = await this.read();
     if (epoch !== this.epoch || this.closed) return;
     this.records = records;
@@ -158,6 +171,7 @@ class Cards extends ItemView {
     });
     const session = this.rounds.get(next);
     this.mode = next;
+    if (next === "express") this.scope = "daily";
     this.skip = session?.skip ?? new Set();
     this.done = session?.done ?? 0;
     // 刚听完切到主动表达，可以接着练同一句。已有表达轮次则回到原位。
@@ -173,7 +187,7 @@ class Cards extends ItemView {
     this.busy = true;
     this.contentEl.inert = true;
     try {
-      await fn();
+      return await fn();
     } finally {
       this.busy = false;
       this.contentEl.inert = false;
@@ -181,12 +195,32 @@ class Cards extends ItemView {
   }
   async update({ f, raw, c }, next) {
     try {
-      await this.app.vault.process(f, (current) =>
-        commit(current, raw, next, c),
-      );
+      let written;
+      await this.app.vault.process(f, (current) => {
+        written = commit(current, raw, next, c);
+        return written;
+      });
+      return written;
     } finally {
       this.plugin.store.invalidate(f.path);
     }
+  }
+  // 同一张卡的口述、连续造句和自评依次落盘，沿用原有的冲突检查。
+  saveAttempt(record, kind) {
+    const time = new Date();
+    this.writing = this.writing.then(async () => {
+      try {
+        const next = addAttempt(record.c, kind, time);
+        const raw = await this.update(record, next);
+        record.c = next;
+        record.raw = raw;
+        return true;
+      } catch (error) {
+        new Notice("练习次数未保存。" + error.message);
+        return false;
+      }
+    });
+    return this.writing;
   }
   async fillTranslation(record) {
     const { c, raw, f } = record;

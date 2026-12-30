@@ -4,6 +4,7 @@ const { AudioCache } = require("./cache");
 const { EdgeTtsProvider } = require("./edge");
 const { CardStore } = require("./src/store");
 const { type } = require("./src/shared");
+const { defaultSize, sizes } = require("./src/daily");
 const Settings = require("./src/settings");
 const Cards = require("./src/view");
 module.exports = class AudioCards extends Plugin {
@@ -14,6 +15,8 @@ module.exports = class AudioCards extends Plugin {
       ...(await this.loadData()),
     };
     delete this.settings.unlockDays;
+    if (!sizes.includes(this.settings.dailySize))
+      this.settings.dailySize = defaultSize;
     this.audio = new AudioCache(this.app.appId || this.app.vault.getName());
     this.edge = new EdgeTtsProvider();
     this.store = new CardStore(this.app.vault, parseYaml);

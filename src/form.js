@@ -1,5 +1,12 @@
 // 创建与编辑卡片表单。
-const { voices, voiceLabels, sample, notePath, fresh, encode } = require("../core");
+const {
+  voices,
+  voiceLabels,
+  sample,
+  notePath,
+  fresh,
+  encode,
+} = require("../core");
 const {
   draft,
   uid,
@@ -8,12 +15,29 @@ const {
   needsTranslation,
 } = require("./shared");
 const { translate } = require("./services");
+const { activity } = require("./attempts");
 const { el, icon, button } = require("./ui");
 module.exports = class FormPage {
   form(d, r) {
     const body = this.body;
     body.replaceChildren();
     el(body, "h1", r ? "编辑卡片" : "创建卡片");
+    if (r) {
+      const listen = activity(r.c, "listen");
+      const express = activity(r.c, "express");
+      el(
+        body,
+        "p",
+        "听写 " +
+          listen.count +
+          " 次　口述 " +
+          express.spoken +
+          " 次　造句 " +
+          express.sentences +
+          " 次",
+        "ac-stats",
+      );
+    }
     const box = el(body, "div", "", "box");
     let translateButton, suggestion;
     const fields = [["en", "英文"]];

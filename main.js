@@ -8,6 +8,7 @@ const { AudioCache } = __require("cache.js");
 const { EdgeTtsProvider } = __require("edge.js");
 const { CardStore } = __require("src/store.js");
 const { type } = __require("src/shared.js");
+const { defaultSize, sizes } = __require("src/daily.js");
 const Settings = __require("src/settings.js");
 const Cards = __require("src/view.js");
 module.exports = class AudioCards extends Plugin {
@@ -18,6 +19,8 @@ module.exports = class AudioCards extends Plugin {
       ...(await this.loadData()),
     };
     delete this.settings.unlockDays;
+    if (!sizes.includes(this.settings.dailySize))
+      this.settings.dailySize = defaultSize;
     this.audio = new AudioCache(this.app.appId || this.app.vault.getName());
     this.edge = new EdgeTtsProvider();
     this.store = new CardStore(this.app.vault, parseYaml);
@@ -2716,11 +2719,233 @@ module.exports = {
 };
 
 },
+"src/daily.js": function (module, exports, __require) {
+// 每台设备按本地日期保留今日名单。练习、自评和复习时间始终从卡片读取。
+const { activity } = __require("src/attempts.js");
+const storageKey = "audio-cards:daily-expression";
+const dayMs = 86400000;
+const sizes = [3, 5, 8, 10];
+const defaultSize = 5;
+
+function describe(card, now) {
+  const schedule = card.practice?.express;
+  const history = card.history.filter((e) => e.mode === "express");
+  const recent = history.slice(-3).reverse();
+  const practice = activity(card, "express");
+  const last = Math.max(
+    practice.last,
+    +new Date(recent[0]?.time) || 0,
+    +new Date(schedule?.last_review) || 0,
+  );
+  const reps = Math.max(schedule?.reps || 0, history.length);
+  const due = schedule?.reps ? +new Date(schedule.due) : 0;
+  // 难度按最近三次表达自评加权。逾期越久优先级越高，避免老卡长期排不上。
+  const difficulty = recent.reduce(
+    (sum, e, i) => sum + (3 - e.rating) * [3, 1.5, 0.5][i],
+    0,
+  );
+  const overdue = due ? Math.max(0, now - due) / dayMs : 0;
+  const idle = last ? Math.min(3, Math.max(0, now - last) / (7 * dayMs)) : 0;
+  const priority =
+    overdue + difficulty + idle + 4 / (1 + practice.count) + 1 / (1 + reps);
+  const reason = !reps
+    ? practice.count
+      ? "尚未自评"
+      : "尚未练过"
+    : recent[0]?.rating === 1
+      ? "上次没说出"
+      : recent[0]?.rating === 2
+        ? "上次有点卡顿"
+        : last && now - last >= 7 * dayMs
+          ? "较久未练"
+          : practice.count < 3 && reps < 3
+            ? "练习较少"
+            : "已到期";
+  return {
+    card,
+    id: card.id,
+    last,
+    reps,
+    count: practice.count,
+    due,
+    priority,
+    reason,
+  };
+}
+
+function choose(pool, count, offered, startId) {
+  if (count <= 0) return [];
+  const byOffer = (a, b) => (offered.get(a.id) || 0) - (offered.get(b.id) || 0);
+  const due = pool
+    .filter((c) => c.reps)
+    .sort(
+      (a, b) => b.priority - a.priority || a.last - b.last || byOffer(a, b),
+    );
+  const fresh = pool
+    .filter((c) => !c.reps)
+    .sort((a, b) => a.count - b.count || a.last - b.last || byOffer(a, b));
+  // 到期卡优先，给没练过的表达留一个位置。刚听过的句子只在符合筛选时优先。
+  const reserve = fresh.length && count > 1 ? 1 : 0;
+  const selected = due.slice(0, count - reserve);
+  const first = fresh.findIndex((c) => c.id === startId);
+  if (first > 0 && fresh[first].count === fresh[0].count)
+    fresh.unshift(...fresh.splice(first, 1));
+  selected.push(...fresh.slice(0, count - selected.length));
+  return selected.map((c) => c.id);
+}
+
+class DailyExpressionDeck {
+  constructor(app) {
+    this.app = app;
+  }
+  read() {
+    try {
+      return this.app.loadLocalStorage?.(storageKey) ?? this.saved;
+    } catch {
+      return this.saved;
+    }
+  }
+  save(state) {
+    this.saved = state;
+    try {
+      this.app.saveLocalStorage?.(storageKey, state);
+    } catch {
+      // 在无法使用设备存储时，当前视图仍维持同一批题。
+    }
+  }
+  show(cards, step = 0, now = Date.now(), startId, limit = defaultSize) {
+    const today = new Date(now).setHours(0, 0, 0, 0);
+    if (!sizes.includes(limit)) limit = defaultSize;
+    const pool = cards
+      .filter((c) => !c.paused && c.zh?.trim())
+      .map((c) => describe(c, now));
+    const byId = new Map(pool.map((c) => [c.id, c]));
+    const saved = this.read();
+    const same = saved?.day === today && Array.isArray(saved.ids);
+    let ids = same ? saved.ids.filter((id) => byId.has(id)) : [];
+    if (ids.length > limit) {
+      // 调低每日上限也不能丢掉已完成的练习，或额外再安排一批。
+      const done = ids.filter((id) => byId.get(id).last >= today);
+      const left = ids.filter((id) => byId.get(id).last < today);
+      ids = done.concat(left.slice(0, Math.max(0, limit - done.length)));
+    }
+    const offered = new Map(
+      Array.isArray(saved?.offered)
+        ? saved.offered.filter(
+            (entry) => Array.isArray(entry) && byId.has(entry[0]),
+          )
+        : [],
+    );
+    // 已练或已自评的卡仍占用今日名额。即使下次到期在今天，也不会再挤进本轮。
+    const freshStart = !same || !saved.ids.length;
+    const candidates = pool.filter(
+      (c) => c.last < today && c.due <= now && !ids.includes(c.id),
+    );
+    const slots =
+      freshStart || saved.limit !== limit
+        ? limit
+        : Math.min(saved.ids.length, limit);
+    const initial = !saved || (same && freshStart) ? startId : null;
+    const picks = choose(candidates, slots - ids.length, offered, initial);
+    for (const id of picks) {
+      ids.push(id);
+      offered.set(id, today);
+    }
+    const pending = ids.filter((id) => byId.get(id).last < today);
+    const current = freshStart ? initial : saved.cursor;
+    let index = pending.indexOf(current);
+    if (index < 0) {
+      // 刚练过当前卡时，按翻页方向取相邻待练卡，避免再多跳一张。
+      const previous = step < 0 && ids.includes(current);
+      const following = previous
+        ? ids
+            .slice(0, ids.indexOf(current))
+            .reverse()
+            .find((id) => pending.includes(id))
+        : ids
+            .slice(ids.indexOf(current) + 1)
+            .find((id) => pending.includes(id));
+      index = following
+        ? pending.indexOf(following)
+        : previous && pending.length
+          ? pending.length - 1
+          : 0;
+    } else if (step && same) {
+      index = (index + step + pending.length) % pending.length;
+    }
+    const cursor = pending[index] ?? null;
+    if (
+      !same ||
+      saved.limit !== limit ||
+      saved.cursor !== cursor ||
+      saved.ids.length !== ids.length ||
+      picks.length
+    )
+      this.save({ day: today, limit, ids, cursor, offered: [...offered] });
+    const currentEntry = byId.get(cursor);
+    return {
+      card: currentEntry?.card,
+      reason: currentEntry?.reason,
+      total: pending.length,
+      position: pending.length ? index + 1 : 0,
+      completed: ids.length - pending.length,
+      size: ids.length,
+      eligible: pool.length,
+      nextDue: !ids.length
+        ? pool.reduce(
+            (next, c) =>
+              c.last < today && c.due > now ? Math.min(next, c.due) : next,
+            Infinity,
+          )
+        : Infinity,
+    };
+  }
+}
+module.exports = { DailyExpressionDeck, defaultSize, sizes };
+
+},
+"src/attempts.js": function (module, exports, __require) {
+// 练习次数与自评排程分开。只存按类型累计的次数和最近完成时间。
+function read(card, kind) {
+  const entry = card.attempts?.[kind];
+  const count = entry?.count;
+  return Number.isSafeInteger(count) && count > 0
+    ? { count, last: +new Date(entry.lastAt) || 0 }
+    : { count: 0, last: 0 };
+}
+
+function activity(card, mode) {
+  const base = read(card, mode);
+  if (mode !== "express") return base;
+  const sentence = read(card, "sentence");
+  return {
+    count: base.count + sentence.count,
+    last: Math.max(base.last, sentence.last),
+    spoken: base.count,
+    sentences: sentence.count,
+  };
+}
+
+function addAttempt(card, kind, time) {
+  const { count } = read(card, kind);
+  return {
+    ...card,
+    attempts: {
+      ...card.attempts,
+      [kind]: { count: count + 1, lastAt: time.toISOString() },
+    },
+  };
+}
+
+module.exports = { activity, addAttempt };
+
+},
 "src/settings.js": function (module, exports, __require) {
 const { PluginSettingTab, Setting, Notice } = require("obsidian");
 const { voiceLabels, sample } = __require("core.js");
 const { type, uid, keyName } = __require("src/shared.js");
 const { synth } = __require("src/services.js");
+const { sizes } = __require("src/daily.js");
 class Settings extends PluginSettingTab {
   hide() {
     this.request = null;
@@ -2777,6 +3002,21 @@ class Settings extends PluginSettingTab {
             btn.setDisabled(false).setButtonText("试听");
           }
         }),
+      );
+    new Setting(this.containerEl)
+      .setName("主动表达 · 每日精选数量")
+      .setDesc(
+        "优先练习到期、容易卡顿或较少练的表达。完成口述、造句或自评后，当天不再重复。",
+      )
+      .addDropdown((drop) =>
+        drop
+          .addOptions(Object.fromEntries(sizes.map((n) => [n, n + " 张"])))
+          .setValue(String(plugin.settings.dailySize))
+          .onChange(async (value) => {
+            plugin.settings.dailySize = Number(value);
+            await plugin.saveData(plugin.settings);
+            for (const view of views()) await view.refreshDaily?.();
+          }),
       );
     const storage = this.app.secretStorage;
     new Setting(this.containerEl)
@@ -3139,6 +3379,7 @@ module.exports = {
 "src/ui.js": function (module, exports, __require) {
 // 轻量 DOM 构造：按钮动作出错时统一以 Notice 提示。
 const { setIcon, Notice } = require("obsidian");
+const { hasEnglish } = __require("src/shared.js");
 function el(parent, tag, text = "", cls = "") {
   const node = parent.ownerDocument.createElement(tag);
   node.className = cls;
@@ -3162,18 +3403,42 @@ function button(parent, text, action, cls = "") {
   return b;
 }
 // 口述由系统输入法完成。插件不录音，造句页可主动提交文字进行解析。
-function dictation(view, parent, title, placeholder, onChange) {
+function dictation(view, parent, record, kind, title, placeholder, onChange) {
   const comparison = el(parent, "div", "", "ac-comparison");
   const heading = el(comparison, "div", "", "line");
   const label = icon(
     el(heading, "label", title),
     view.mode === "express" ? "speech" : "pencil-line",
   );
+  const saved = el(label, "small", "", "ac-saved");
+  saved.setAttribute("role", "status");
+  // 一次作答只写一次，清空重练或切到新题后重新计数。
+  let write;
+  const reset = () => {
+    write = undefined;
+    saved.textContent = "";
+  };
+  const attempt = {
+    finish() {
+      if (write) return write;
+      if (!hasEnglish(field.value)) return true;
+      const pending = view.saveAttempt(record, kind);
+      write = pending;
+      pending.then((ok) => {
+        if (write !== pending) return;
+        if (ok) saved.textContent = "已记录";
+        else write = undefined;
+      });
+      return pending;
+    },
+  };
+  view.attempt = attempt;
   const clear = button(
     heading,
     "清空",
     () => {
       field.value = "";
+      reset();
       field.style.height = "";
       clear.disabled = true;
       onChange(true);
@@ -3192,13 +3457,14 @@ function dictation(view, parent, title, placeholder, onChange) {
   field.placeholder = placeholder;
   field.oninput = () => {
     clear.disabled = !field.value;
+    if (!field.value.trim()) reset();
     field.style.height = "auto";
     field.style.height = field.scrollHeight + "px";
     onChange(false);
   };
   const answer = el(comparison, "div", "", "answer");
   answer.id = "ac-answer-" + view.epoch;
-  return { comparison, field, answer };
+  return { comparison, field, answer, attempt };
 }
 module.exports = { el, icon, button, dictation };
 
@@ -3206,6 +3472,8 @@ module.exports = { el, icon, button, dictation };
 "src/view.js": function (module, exports, __require) {
 // 卡片视图：生命周期、播放、标签切换与写入；各页面方法由独立模块混入。
 const { ExpressionDeck } = __require("src/deck.js");
+const { DailyExpressionDeck } = __require("src/daily.js");
+const { addAttempt } = __require("src/attempts.js");
 const { ItemView, Notice } = require("obsidian");
 const { notePath, commit } = __require("core.js");
 const { keyFor } = __require("cache.js");
@@ -3234,7 +3502,10 @@ class Cards extends ItemView {
     this.mode = "listen";
     this.rounds = new Map();
     this.deck = new ExpressionDeck();
+    this.dailyDeck = new DailyExpressionDeck(this.app);
+    this.scope = "daily";
     this.exercises = new Map();
+    this.writing = Promise.resolve(true);
     this.skip = new Set();
     this.done = 0;
     this.create = draft(this.plugin.settings.voice);
@@ -3250,6 +3521,9 @@ class Cards extends ItemView {
     this.stop();
     clearTimeout(this.timer);
     this.plugin.syncMobileChrome?.();
+    this.attempt?.finish();
+    this.attempt = null;
+    await this.writing;
   }
   stop() {
     this.playId = (this.playId || 0) + 1;
@@ -3325,12 +3599,15 @@ class Cards extends ItemView {
   }
   async go(tab, auto = tab === 1 && this.tab !== 1, step = 0) {
     if (this.busy || this.closed) return;
+    this.attempt?.finish();
+    this.attempt = null;
     this.stop();
     clearTimeout(this.timer);
     this.panel = this.cue = null;
     this.startReview = null;
     this.speedIndex = 0;
     this.finished = false;
+    if (tab === 1 && this.tab !== 1) this.scope = "daily";
     this.tab = tab;
     const epoch = (this.epoch = uid());
     this.contentEl.empty();
@@ -3349,6 +3626,8 @@ class Cards extends ItemView {
       if (i === tab) tabButton.setAttribute("aria-current", "page");
     });
     if (tab === 0) return this.form(this.create);
+    await this.writing;
+    if (epoch !== this.epoch || this.closed) return;
     const records = await this.read();
     if (epoch !== this.epoch || this.closed) return;
     this.records = records;
@@ -3364,6 +3643,7 @@ class Cards extends ItemView {
     });
     const session = this.rounds.get(next);
     this.mode = next;
+    if (next === "express") this.scope = "daily";
     this.skip = session?.skip ?? new Set();
     this.done = session?.done ?? 0;
     // 刚听完切到主动表达，可以接着练同一句。已有表达轮次则回到原位。
@@ -3379,7 +3659,7 @@ class Cards extends ItemView {
     this.busy = true;
     this.contentEl.inert = true;
     try {
-      await fn();
+      return await fn();
     } finally {
       this.busy = false;
       this.contentEl.inert = false;
@@ -3387,12 +3667,32 @@ class Cards extends ItemView {
   }
   async update({ f, raw, c }, next) {
     try {
-      await this.app.vault.process(f, (current) =>
-        commit(current, raw, next, c),
-      );
+      let written;
+      await this.app.vault.process(f, (current) => {
+        written = commit(current, raw, next, c);
+        return written;
+      });
+      return written;
     } finally {
       this.plugin.store.invalidate(f.path);
     }
+  }
+  // 同一张卡的口述、连续造句和自评依次落盘，沿用原有的冲突检查。
+  saveAttempt(record, kind) {
+    const time = new Date();
+    this.writing = this.writing.then(async () => {
+      try {
+        const next = addAttempt(record.c, kind, time);
+        const raw = await this.update(record, next);
+        record.c = next;
+        record.raw = raw;
+        return true;
+      } catch (error) {
+        new Notice("练习次数未保存。" + error.message);
+        return false;
+      }
+    });
+    return this.writing;
   }
   async fillTranslation(record) {
     const { c, raw, f } = record;
@@ -3428,15 +3728,19 @@ module.exports = Cards;
 },
 "src/deck.js": function (module, exports, __require) {
 // 主动表达每轮遍历所有可练卡。顺序在本轮内固定，方便来回对照。
+const { activity } = __require("src/attempts.js");
 function order(cards, now) {
   const ranked = cards.map((c) => {
     const schedule = c.practice?.express;
     const history = c.history.filter((entry) => entry.mode === "express");
-    const last = history.at(-1) || c.history.at(-1);
+    const last = history.at(-1);
+    const practice = activity(c, "express");
     return {
       id: c.id,
       due: schedule?.reps && schedule.due <= now ? 0 : 1,
       difficulty: last?.rating ?? 2,
+      count: practice.count,
+      practiced: practice.last,
       reps: Math.max(schedule?.reps || 0, history.length),
       date: +schedule?.due || 0,
     };
@@ -3445,6 +3749,8 @@ function order(cards, now) {
     (a, b) =>
       a.due - b.due ||
       a.difficulty - b.difficulty ||
+      a.count - b.count ||
+      a.practiced - b.practiced ||
       a.reps - b.reps ||
       a.date - b.date,
   );
@@ -3512,6 +3818,25 @@ const { modes, reviewRates, uid } = __require("src/shared.js");
 const { el, icon, button, dictation } = __require("src/ui.js");
 const { expand } = __require("src/expand.js");
 module.exports = class ReviewPage {
+  refreshDaily() {
+    if (
+      this.tab !== 1 ||
+      this.mode !== "express" ||
+      this.scope !== "daily" ||
+      this.closed ||
+      this.busy ||
+      this.player
+    )
+      return;
+    if (
+      this.contentEl.querySelector(
+        ".ac-practice, .ac-dictation:focus, .answer:not(:empty)",
+      ) ||
+      this.contentEl.querySelector(".ac-dictation")?.value
+    )
+      return;
+    return this.go(1, false);
+  }
   review(auto, step) {
     const body = this.body;
     const mode = this.mode;
@@ -3519,9 +3844,18 @@ module.exports = class ReviewPage {
     const express = mode === "express";
     const cards = this.records.map((r) => r.c);
     const now = Date.now();
-    const deck = express
-      ? this.deck.show(cards, step, now, this.current)
-      : null;
+    const daily = express && this.scope === "daily";
+    const deck = daily
+      ? this.dailyDeck.show(
+          cards,
+          step,
+          now,
+          this.current,
+          this.plugin.settings.dailySize,
+        )
+      : express
+        ? this.deck.show(cards, step, now, this.current)
+        : null;
     const list = express ? [] : queue(cards, this.skip, now);
     const c = express
       ? deck.card
@@ -3533,7 +3867,9 @@ module.exports = class ReviewPage {
       line,
       "small",
       express
-        ? "循环练习　·　已评 " + this.done
+        ? daily
+          ? "今日完成 " + deck.completed
+          : "全部卡片　·　已评 " + this.done
         : "已评 " + this.done + "　·　剩余 " + list.length + " 张",
       "ac-count",
     );
@@ -3559,6 +3895,38 @@ module.exports = class ReviewPage {
         return this.go(2);
       });
     };
+    const switchScope = (scope) => {
+      if (this.busy || this.scope === scope || !body.isConnected) return;
+      this.scope = scope;
+      return this.go(1, false);
+    };
+    if (daily && deck.eligible) {
+      const midnight = new Date(now);
+      midnight.setHours(24, 0, 0, 0);
+      const refresh = Math.min(+midnight, deck.nextDue);
+      this.timer = setTimeout(
+        () => this.refreshDaily(),
+        Math.max(100, refresh - Date.now() + 50),
+      );
+    }
+    if (daily && !c && deck.eligible) {
+      const completed = deck.completed > 0;
+      const box = el(body, "div", "", "box ac-day-end");
+      icon(
+        el(box, "h2", completed ? "今日精选已完成" : "暂无待练的表达"),
+        "circle-check",
+      );
+      el(
+        box,
+        "p",
+        completed
+          ? "今天完成 " + deck.completed + " 张，明天再来练新一组。"
+          : "目前没有到期或没练过的卡片。",
+      );
+      button(box, "练习全部卡片", () => switchScope("all"), "primary");
+      translationHint();
+      return;
+    }
     if (!c) {
       const box = el(body, "div", "", "box");
       el(
@@ -3600,10 +3968,16 @@ module.exports = class ReviewPage {
       button(body, "创建卡片", () => this.go(0), "primary");
       return;
     }
-    const record = this.records.find((r) => r.c === c);
+    const record = { ...this.records.find((r) => r.c === c) };
     if (express) {
       const pager = el(line, "div", "", "line ac-pager");
-      pager.title = "本次已评 " + this.done + " 张";
+      pager.title = daily
+        ? "今日完成 " +
+          deck.completed +
+          " / " +
+          deck.size +
+          "，左右切换待练卡片"
+        : "本次已评 " + this.done + " 张";
       const move = (direction) => {
         if (pager.isConnected) return this.go(1, false, direction);
       };
@@ -3621,6 +3995,23 @@ module.exports = class ReviewPage {
         "polite",
       );
       jump("下一张", 1);
+      const tools = el(body, "div", "", "line ac-scope");
+      const range = el(tools, "select");
+      range.setAttribute("aria-label", "主动表达练习范围");
+      el(range, "option", "今日精选").value = "daily";
+      el(range, "option", "全部卡片").value = "all";
+      range.value = this.scope;
+      range.onchange = () => switchScope(range.value);
+      el(tools, "small", daily ? deck.reason : "循环练习");
+      if (daily) {
+        const bar = el(body, "progress", "", "ac-daily-progress");
+        bar.max = deck.size;
+        bar.value = deck.completed;
+        bar.setAttribute(
+          "aria-label",
+          "今日完成 " + deck.completed + " / " + deck.size,
+        );
+      }
     } else {
       const progress = el(body, "progress");
       progress.max = this.done + list.length;
@@ -3661,8 +4052,10 @@ module.exports = class ReviewPage {
     const controls = el(panel, "div", "", "ac-controls");
     const showLabel = express ? "查看英文" : "查看原文";
     const toggle = button(controls, showLabel, () => {
-      if (!this.busy)
-        showAnswer(toggle.getAttribute("aria-expanded") !== "true");
+      if (this.busy) return;
+      const open = toggle.getAttribute("aria-expanded") !== "true";
+      if (open) attempt.finish();
+      showAnswer(open);
     });
     const updateToggle = (open) => {
       toggle.setAttribute("aria-expanded", String(open));
@@ -3736,7 +4129,12 @@ module.exports = class ReviewPage {
     updateSpeed();
     if (express) {
       icon(
-        button(controls, "AI 造句", () => expand(this, source, c), "ac-expand"),
+        button(
+          controls,
+          "AI 造句",
+          () => expand(this, source, record),
+          "ac-expand",
+        ),
         "sparkles",
       );
     } else
@@ -3749,9 +4147,11 @@ module.exports = class ReviewPage {
         }),
         "skip-forward",
       );
-    const { comparison, field, answer } = dictation(
+    const { comparison, field, answer, attempt } = dictation(
       this,
       source,
+      record,
+      mode,
       express ? "我的口述" : "我的听写",
       express ? "口述或输入英文" : "输入听到的句子",
       (cleared) => {
@@ -3764,18 +4164,25 @@ module.exports = class ReviewPage {
     toggle.setAttribute("aria-controls", answer.id);
     const ratings = el(source, "div", "", "rating");
     ratings.setAttribute("aria-label", config.rating);
-    let options;
+    let options, gradedCard;
     config.labels.forEach((label, i) => {
       const rate = button(ratings, label, async () => {
         if (this.busy || !rate.isConnected) return;
         this.stop();
-        await this.lock(async () => {
-          options ??= preview(c, uid(), new Date(), mode);
+        const graded = await this.lock(async () => {
+          const saved = attempt.finish();
+          await this.writing;
+          if (!(await saved)) return;
+          if (gradedCard !== record.c) {
+            options = preview(record.c, uid(), new Date(), mode);
+            gradedCard = record.c;
+          }
           await this.update(record, options[i].next);
           this.done++;
           this.current = null;
+          return true;
         });
-        await this.go(1, true, express ? 1 : 0);
+        if (graded) await this.go(1, true, express ? 1 : 0);
       });
       icon(rate, ["frown", "meh", "smile"][i]);
     });
@@ -3792,8 +4199,12 @@ const { generateExercises } = __require("src/services.js");
 const { attachFeedback } = __require("src/feedback.js");
 
 // 在原卡位置练习，不覆盖原卡输入或评分。只缓存最近 20 张卡的题目，不缓存口述。
-function expand(view, source, card) {
+function expand(view, source, record) {
   if (view.busy || !source.isConnected) return;
+  const card = record.c;
+  const base = view.attempt;
+  base.finish();
+  view.attempt = null;
   const key = JSON.stringify([card.id, card.en]);
   const cache = view.exercises;
   const session = cache.get(key) || { index: 0 };
@@ -3824,6 +4235,8 @@ function expand(view, source, card) {
       "返回原卡",
       () => {
         if (!active()) return;
+        view.attempt?.finish();
+        view.attempt = base;
         view.stop();
         view.finished = false;
         back.remove();
@@ -3903,9 +4316,11 @@ function expand(view, source, card) {
     }
     panel.hidden = false;
     task.append(panel);
-    const { field, answer } = dictation(
+    const { field, answer, attempt } = dictation(
       view,
       task,
+      record,
+      "sentence",
       "我的造句",
       "用自己的话说，或输入英文",
       (cleared) => {
@@ -3929,11 +4344,15 @@ function expand(view, source, card) {
       actions,
       active,
       () => reveal(false),
+      attempt,
     );
     toggle.setAttribute("aria-controls", answer.id);
     toggle.setAttribute("aria-expanded", "false");
     function reveal(open) {
-      if (open) feedback.hide();
+      if (open) {
+        attempt.finish();
+        feedback.hide();
+      }
       toggle.setAttribute("aria-expanded", String(open));
       toggle.textContent = open ? "收起参考" : "查看参考";
       answer.replaceChildren();
@@ -3959,6 +4378,7 @@ function expand(view, source, card) {
         more ? "再生成 3 句" : "再练一句",
         () => {
           if (!next.isConnected || session.pending) return;
+          attempt.finish();
           view.stop();
           if (more) return load(next);
           session.index++;
@@ -3986,6 +4406,7 @@ function expand(view, source, card) {
     try {
       await session.pending;
       if (!active()) return;
+      view.attempt?.finish();
       message.replaceChildren();
       show();
       if (next && scroll) scroll.scrollTop = 0;
@@ -4016,6 +4437,7 @@ function attachFeedback(
   actions,
   active,
   closeReference,
+  attemptTracker,
 ) {
   const container = el(answer.parentNode, "div", "", "ac-feedback");
   answer.before(container);
@@ -4119,6 +4541,7 @@ function attachFeedback(
   }
   async function submit() {
     if (analyze.disabled || !active() || !actions.parentNode) return;
+    attemptTracker.finish();
     if (result && wanted) return hide();
     closeReference();
     wanted = true;
@@ -4158,7 +4581,14 @@ module.exports = { attachFeedback };
 },
 "src/form.js": function (module, exports, __require) {
 // 创建与编辑卡片表单。
-const { voices, voiceLabels, sample, notePath, fresh, encode } = __require("core.js");
+const {
+  voices,
+  voiceLabels,
+  sample,
+  notePath,
+  fresh,
+  encode,
+} = __require("core.js");
 const {
   draft,
   uid,
@@ -4167,12 +4597,29 @@ const {
   needsTranslation,
 } = __require("src/shared.js");
 const { translate } = __require("src/services.js");
+const { activity } = __require("src/attempts.js");
 const { el, icon, button } = __require("src/ui.js");
 module.exports = class FormPage {
   form(d, r) {
     const body = this.body;
     body.replaceChildren();
     el(body, "h1", r ? "编辑卡片" : "创建卡片");
+    if (r) {
+      const listen = activity(r.c, "listen");
+      const express = activity(r.c, "express");
+      el(
+        body,
+        "p",
+        "听写 " +
+          listen.count +
+          " 次　口述 " +
+          express.spoken +
+          " 次　造句 " +
+          express.sentences +
+          " 次",
+        "ac-stats",
+      );
+    }
     const box = el(body, "div", "", "box");
     let translateButton, suggestion;
     const fields = [["en", "英文"]];
@@ -4349,6 +4796,7 @@ module.exports = class FormPage {
 const { Modal, Notice } = require("obsidian");
 const { audioPath, notePath, state } = __require("core.js");
 const { keyFor } = __require("cache.js");
+const { activity } = __require("src/attempts.js");
 const { modes, hasKey, needsTranslation } = __require("src/shared.js");
 const { el, icon, button } = __require("src/ui.js");
 module.exports = class ManagePage {
@@ -4539,12 +4987,11 @@ module.exports = class ManagePage {
           "item",
         );
         el(item, "span", c.en);
-        el(
-          item,
-          "small",
-          status +
-            (needsTranslation(c) && status !== "待翻译" ? " · 待翻译" : ""),
-        );
+        const stats = activity(c, this.mode);
+        const info = [status === "新卡" && stats.count ? "未自评" : status];
+        if (needsTranslation(c) && status !== "待翻译") info.push("待翻译");
+        if (stats.count) info.push("练习 " + stats.count + " 次");
+        el(item, "small", info.join(" · "));
         icon(
           button(row, "", () => this.play(c), "light"),
           "volume-2",

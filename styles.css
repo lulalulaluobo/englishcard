@@ -229,6 +229,8 @@
 }
 .ac-root .ac-review-header:has(.ac-pager) .ac-count,
 .ac-root .ac-practicing .ac-modes,
+.ac-root .ac-practicing .ac-scope,
+.ac-root .ac-practicing .ac-daily-progress,
 .ac-root .ac-practicing .ac-missing {
   display: none;
 }
@@ -413,6 +415,16 @@
   gap: 7px;
   color: #226553;
   cursor: text;
+}
+.ac-root .ac-stats {
+  color: var(--ac-muted);
+  font-size: 13px;
+  margin: -6px 0 16px;
+}
+.ac-root .ac-saved {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ac-accent);
 }
 .ac-root .ac-comparison button.ac-clear {
   font-size: 13px;
@@ -691,6 +703,40 @@
   color: #b24431;
   text-decoration: line-through;
   text-decoration-thickness: 1.5px;
+}
+.ac-root .ac-scope {
+  margin: -12px 0 12px;
+}
+.ac-root .ac-scope select {
+  max-width: 60%;
+  font-size: 14px;
+  font-weight: 550;
+  padding: 8px 12px;
+  background-color: var(--ac-tint);
+  color: var(--ac-accent);
+  min-height: 40px;
+  border-radius: 11px;
+}
+.ac-root .ac-scope small {
+  font-size: 13px;
+}
+.ac-root progress.ac-daily-progress {
+  margin: 0 0 16px;
+  height: 4px;
+}
+.ac-root .ac-day-end h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+  font-size: 20px;
+}
+.ac-root .ac-day-end p {
+  color: var(--ac-muted);
+  margin: 0 0 10px;
+}
+.ac-root .ac-day-end .primary {
+  margin: 10px 0 0;
 }
 /* 题目始终在前，句型说明和详细点评按需展开。 */
 .ac-root .ac-pager {

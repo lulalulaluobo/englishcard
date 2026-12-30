@@ -2,6 +2,7 @@ const { PluginSettingTab, Setting, Notice } = require("obsidian");
 const { voiceLabels, sample } = require("../core");
 const { type, uid, keyName } = require("./shared");
 const { synth } = require("./services");
+const { sizes } = require("./daily");
 class Settings extends PluginSettingTab {
   hide() {
     this.request = null;
@@ -58,6 +59,21 @@ class Settings extends PluginSettingTab {
             btn.setDisabled(false).setButtonText("试听");
           }
         }),
+      );
+    new Setting(this.containerEl)
+      .setName("主动表达 · 每日精选数量")
+      .setDesc(
+        "优先练习到期、容易卡顿或较少练的表达。完成口述、造句或自评后，当天不再重复。",
+      )
+      .addDropdown((drop) =>
+        drop
+          .addOptions(Object.fromEntries(sizes.map((n) => [n, n + " 张"])))
+          .setValue(String(plugin.settings.dailySize))
+          .onChange(async (value) => {
+            plugin.settings.dailySize = Number(value);
+            await plugin.saveData(plugin.settings);
+            for (const view of views()) await view.refreshDaily?.();
+          }),
       );
     const storage = this.app.secretStorage;
     new Setting(this.containerEl)

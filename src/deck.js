@@ -1,13 +1,17 @@
 // 主动表达每轮遍历所有可练卡。顺序在本轮内固定，方便来回对照。
+const { activity } = require("./attempts");
 function order(cards, now) {
   const ranked = cards.map((c) => {
     const schedule = c.practice?.express;
     const history = c.history.filter((entry) => entry.mode === "express");
-    const last = history.at(-1) || c.history.at(-1);
+    const last = history.at(-1);
+    const practice = activity(c, "express");
     return {
       id: c.id,
       due: schedule?.reps && schedule.due <= now ? 0 : 1,
       difficulty: last?.rating ?? 2,
+      count: practice.count,
+      practiced: practice.last,
       reps: Math.max(schedule?.reps || 0, history.length),
       date: +schedule?.due || 0,
     };
@@ -16,6 +20,8 @@ function order(cards, now) {
     (a, b) =>
       a.due - b.due ||
       a.difficulty - b.difficulty ||
+      a.count - b.count ||
+      a.practiced - b.practiced ||
       a.reps - b.reps ||
       a.date - b.date,
   );

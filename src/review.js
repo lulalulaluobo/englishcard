@@ -4,6 +4,25 @@ const { modes, reviewRates, uid } = require("./shared");
 const { el, icon, button, dictation } = require("./ui");
 const { expand } = require("./expand");
 module.exports = class ReviewPage {
+  refreshDaily() {
+    if (
+      this.tab !== 1 ||
+      this.mode !== "express" ||
+      this.scope !== "daily" ||
+      this.closed ||
+      this.busy ||
+      this.player
+    )
+      return;
+    if (
+      this.contentEl.querySelector(
+        ".ac-practice, .ac-dictation:focus, .answer:not(:empty)",
+      ) ||
+      this.contentEl.querySelector(".ac-dictation")?.value
+    )
+      return;
+    return this.go(1, false);
+  }
   review(auto, step) {
     const body = this.body;
     const mode = this.mode;
@@ -11,9 +30,18 @@ module.exports = class ReviewPage {
     const express = mode === "express";
     const cards = this.records.map((r) => r.c);
     const now = Date.now();
-    const deck = express
-      ? this.deck.show(cards, step, now, this.current)
-      : null;
+    const daily = express && this.scope === "daily";
+    const deck = daily
+      ? this.dailyDeck.show(
+          cards,
+          step,
+          now,
+          this.current,
+          this.plugin.settings.dailySize,
+        )
+      : express
+        ? this.deck.show(cards, step, now, this.current)
+        : null;
     const list = express ? [] : queue(cards, this.skip, now);
     const c = express
       ? deck.card
@@ -25,7 +53,9 @@ module.exports = class ReviewPage {
       line,
       "small",
       express
-        ? "循环练习　·　已评 " + this.done
+        ? daily
+          ? "今日完成 " + deck.completed
+          : "全部卡片　·　已评 " + this.done
         : "已评 " + this.done + "　·　剩余 " + list.length + " 张",
       "ac-count",
     );
@@ -51,6 +81,38 @@ module.exports = class ReviewPage {
         return this.go(2);
       });
     };
+    const switchScope = (scope) => {
+      if (this.busy || this.scope === scope || !body.isConnected) return;
+      this.scope = scope;
+      return this.go(1, false);
+    };
+    if (daily && deck.eligible) {
+      const midnight = new Date(now);
+      midnight.setHours(24, 0, 0, 0);
+      const refresh = Math.min(+midnight, deck.nextDue);
+      this.timer = setTimeout(
+        () => this.refreshDaily(),
+        Math.max(100, refresh - Date.now() + 50),
+      );
+    }
+    if (daily && !c && deck.eligible) {
+      const completed = deck.completed > 0;
+      const box = el(body, "div", "", "box ac-day-end");
+      icon(
+        el(box, "h2", completed ? "今日精选已完成" : "暂无待练的表达"),
+        "circle-check",
+      );
+      el(
+        box,
+        "p",
+        completed
+          ? "今天完成 " + deck.completed + " 张，明天再来练新一组。"
+          : "目前没有到期或没练过的卡片。",
+      );
+      button(box, "练习全部卡片", () => switchScope("all"), "primary");
+      translationHint();
+      return;
+    }
     if (!c) {
       const box = el(body, "div", "", "box");
       el(
@@ -92,10 +154,16 @@ module.exports = class ReviewPage {
       button(body, "创建卡片", () => this.go(0), "primary");
       return;
     }
-    const record = this.records.find((r) => r.c === c);
+    const record = { ...this.records.find((r) => r.c === c) };
     if (express) {
       const pager = el(line, "div", "", "line ac-pager");
-      pager.title = "本次已评 " + this.done + " 张";
+      pager.title = daily
+        ? "今日完成 " +
+          deck.completed +
+          " / " +
+          deck.size +
+          "，左右切换待练卡片"
+        : "本次已评 " + this.done + " 张";
       const move = (direction) => {
         if (pager.isConnected) return this.go(1, false, direction);
       };
@@ -113,6 +181,23 @@ module.exports = class ReviewPage {
         "polite",
       );
       jump("下一张", 1);
+      const tools = el(body, "div", "", "line ac-scope");
+      const range = el(tools, "select");
+      range.setAttribute("aria-label", "主动表达练习范围");
+      el(range, "option", "今日精选").value = "daily";
+      el(range, "option", "全部卡片").value = "all";
+      range.value = this.scope;
+      range.onchange = () => switchScope(range.value);
+      el(tools, "small", daily ? deck.reason : "循环练习");
+      if (daily) {
+        const bar = el(body, "progress", "", "ac-daily-progress");
+        bar.max = deck.size;
+        bar.value = deck.completed;
+        bar.setAttribute(
+          "aria-label",
+          "今日完成 " + deck.completed + " / " + deck.size,
+        );
+      }
     } else {
       const progress = el(body, "progress");
       progress.max = this.done + list.length;
@@ -153,8 +238,10 @@ module.exports = class ReviewPage {
     const controls = el(panel, "div", "", "ac-controls");
     const showLabel = express ? "查看英文" : "查看原文";
     const toggle = button(controls, showLabel, () => {
-      if (!this.busy)
-        showAnswer(toggle.getAttribute("aria-expanded") !== "true");
+      if (this.busy) return;
+      const open = toggle.getAttribute("aria-expanded") !== "true";
+      if (open) attempt.finish();
+      showAnswer(open);
     });
     const updateToggle = (open) => {
       toggle.setAttribute("aria-expanded", String(open));
@@ -228,7 +315,12 @@ module.exports = class ReviewPage {
     updateSpeed();
     if (express) {
       icon(
-        button(controls, "AI 造句", () => expand(this, source, c), "ac-expand"),
+        button(
+          controls,
+          "AI 造句",
+          () => expand(this, source, record),
+          "ac-expand",
+        ),
         "sparkles",
       );
     } else
@@ -241,9 +333,11 @@ module.exports = class ReviewPage {
         }),
         "skip-forward",
       );
-    const { comparison, field, answer } = dictation(
+    const { comparison, field, answer, attempt } = dictation(
       this,
       source,
+      record,
+      mode,
       express ? "我的口述" : "我的听写",
       express ? "口述或输入英文" : "输入听到的句子",
       (cleared) => {
@@ -256,18 +350,25 @@ module.exports = class ReviewPage {
     toggle.setAttribute("aria-controls", answer.id);
     const ratings = el(source, "div", "", "rating");
     ratings.setAttribute("aria-label", config.rating);
-    let options;
+    let options, gradedCard;
     config.labels.forEach((label, i) => {
       const rate = button(ratings, label, async () => {
         if (this.busy || !rate.isConnected) return;
         this.stop();
-        await this.lock(async () => {
-          options ??= preview(c, uid(), new Date(), mode);
+        const graded = await this.lock(async () => {
+          const saved = attempt.finish();
+          await this.writing;
+          if (!(await saved)) return;
+          if (gradedCard !== record.c) {
+            options = preview(record.c, uid(), new Date(), mode);
+            gradedCard = record.c;
+          }
           await this.update(record, options[i].next);
           this.done++;
           this.current = null;
+          return true;
         });
-        await this.go(1, true, express ? 1 : 0);
+        if (graded) await this.go(1, true, express ? 1 : 0);
       });
       icon(rate, ["frown", "meh", "smile"][i]);
     });

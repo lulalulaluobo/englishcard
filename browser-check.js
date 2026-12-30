@@ -40,6 +40,7 @@ async function test() {
                 },
               ],
               cachedRead: () => md,
+              process: async (_file, update) => (md = update(md)),
             },
           };
           const api = {
@@ -219,6 +220,12 @@ async function test() {
       );
     await page.setViewportSize({ width: 320, height: 680 });
     await selectMode("主动表达");
+    const range = page.getByRole("combobox", { name: "主动表达练习范围" });
+    assert.equal(await range.inputValue(), "daily");
+    await range.selectOption("all");
+    await page.locator(".ac-scope small", { hasText: "循环练习" }).waitFor();
+    await range.selectOption("daily");
+    await page.locator(".ac-daily-progress").waitFor();
     await hiddenEnglish();
     assert.equal(await page.evaluate(() => window.view.player === null), true);
     assert.match(await page.locator(".ac-prompt").textContent(), /花有再开时/);
@@ -243,6 +250,8 @@ async function test() {
     await context.setOffline(false);
     await page.locator(".ac-expand").tap();
     await page.locator(".ac-task-zh").waitFor({ timeout: 3500 });
+    assert.ok(await page.locator(".ac-scope").isHidden());
+    assert.ok(await page.locator(".ac-daily-progress").isHidden());
     assert.ok(
       !(await page.locator(".ac-practice").textContent()).includes("We may"),
     );
@@ -283,6 +292,12 @@ async function test() {
           height: width === 390 ? 844 : 960,
         });
         await page.locator(".ac-scroll").evaluate((el) => (el.scrollTop = 0));
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve)),
+            ),
+        );
         await page.screenshot({
           path: process.env.AC_SHOTS + "/practice-" + width + ".png",
         });
@@ -298,6 +313,19 @@ async function test() {
     assert.equal(await field.inputValue(), "Flowers can bloom again.");
     await page.getByRole("button", { name: "下一张" }).tap();
     await hiddenEnglish();
+    await page.locator(".ac-day-end").waitFor({ timeout: 3000 });
+    await page.getByRole("button", { name: "练习全部卡片" }).tap();
+    assert.deepEqual(
+      await page.evaluate(() => {
+        const c = window.view.records[0].c;
+        return [
+          c.attempts.express.count,
+          c.attempts.sentence.count,
+          c.history.length,
+        ];
+      }),
+      [1, 1, 0],
+    );
     await page.getByRole("button", { name: "上一张" }).tap();
     await hiddenEnglish();
     if (process.env.AC_SHOTS)

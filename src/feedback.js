@@ -11,6 +11,7 @@ function attachFeedback(
   actions,
   active,
   closeReference,
+  attemptTracker,
 ) {
   const container = el(answer.parentNode, "div", "", "ac-feedback");
   answer.before(container);
@@ -114,6 +115,7 @@ function attachFeedback(
   }
   async function submit() {
     if (analyze.disabled || !active() || !actions.parentNode) return;
+    attemptTracker.finish();
     if (result && wanted) return hide();
     closeReference();
     wanted = true;
